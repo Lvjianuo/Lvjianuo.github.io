@@ -1,8 +1,2265 @@
-<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
-<script src="js/core.js"></script><script src="js/store.js"></script>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><title>羽迹 · 写入演示数据</title>
+<style>body{font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#F6F4FF;color:#232A5C}</style>
+</head>
+<body>
+<script>
+
+/* 羽迹网页版核心逻辑 —— 由 web/build-core.js 自动生成，请勿手改。
+   来源：miniprogram 的 contract/knowledge/util/analyzer/frameAnalyzer，算法零改动。 */
+(function (global) {
+  'use strict'
+
+  // wx API 最小 shim：仅供 util.js 内的 toast/confirm 使用，浏览器下映射到原生 UI。
+  global.wx = global.wx || {
+    showToast: function (o) { if (global.YujiUI && global.YujiUI.toast) global.YujiUI.toast(o && o.title) },
+    showModal: function (o) { global.YujiUI && global.YujiUI.confirm
+      ? global.YujiUI.confirm(o && o.content, o && o.title).then(function (ok) { o.success && o.success({ confirm: ok }) })
+      : (o.success && o.success({ confirm: !!global.confirm(o && o.content) })) },
+    getStorageSync: function (k) { try { var v = localStorage.getItem(k); return v === null ? '' : JSON.parse(v) } catch (e) { return '' } },
+    setStorageSync: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)) } catch (e) {} },
+    removeStorageSync: function (k) { try { localStorage.removeItem(k) } catch (e) {} }
+  }
+
+  var registry = {}
+  function define(id, fn) { registry[id] = { fn: fn, module: { exports: {} }, loaded: false } }
+  function normalize(p) {
+    var stack = []
+    String(p).split('/').forEach(function (s) {
+      if (s === '.' || s === '') return
+      if (s === '..') stack.pop()
+      else stack.push(s)
+    })
+    return './' + stack.join('/')
+  }
+  function dirname(p) { var i = p.lastIndexOf('/'); return i < 0 ? '.' : (p.slice(0, i) || '.') }
+  function makeRequire(fromId) {
+    return function (rel) { return load(normalize(dirname(fromId) + '/' + rel)) }
+  }
+  function load(id) {
+    id = normalize(id)
+    var m = registry[id]
+    if (!m) throw new Error('Cannot find module ' + id)
+    if (m.loaded) return m.module.exports
+    m.loaded = true
+    m.fn(m.module, m.module.exports, makeRequire(id))
+    return m.module.exports
+  }
+
+  define("./utils/contract.js", function (module, exports, require) {
+// 羽迹 · 个人球技数据诊断 —— 数据契约与指标口径
+// 分析对象只有用户本人：不做对局模拟 / 胜负预测 / 对手分析。
+
+const STORAGE = {
+  VIDEOS: 'yuji_videos',
+  ANALYSES: 'yuji_analyses',
+  PROFILE: 'yuji_profile',
+  SETTINGS: 'yuji_settings',
+  CHECKINS: 'yuji_checkins',
+  REVIEWS: 'yuji_reviews'
+}
+
+const SETTINGS_KEY = STORAGE.SETTINGS
+const DEFAULT_SETTINGS = { aiMode: 'demo', trainingScenario: 'training' }
+
+// 统一入口：所有上传都进入同一套八项指标数据诊断，不再区分分析模板。
+const ANALYSIS_MODE = {
+  key: 'full',
+  name: '技术数据诊断',
+  desc: '八项技术指标 + 落点 / 失误 / 回合结构 / 强度，附四周训练方案'
+}
+
+// 训练场景：只影响指标的合理预期，不用于识别身份
+const SCENARIOS = [
+  { key: 'training', label: '日常训练', desc: '多球 / 相持练习，节奏稳定' },
+  { key: 'serve', label: '发球专项', desc: '重点记录发球落点与稳定性' },
+  { key: 'footwork', label: '步法专项', desc: '重点记录到位率与回位效率' },
+  { key: 'match', label: '实战对局', desc: '含压力情境，失误与强度波动更有参考价值' }
+]
+
+// 八项技术指标（参照专业队个人技术统计口径）
+const DIMENSIONS = [
+  { key: 'serve', name: '发球', desc: '落点分区、稳定性、发球质量', bench: '网前球成功率 ≥80%' },
+  { key: 'receive', name: '接发', desc: '判断、启动、回球质量与主动性', bench: '接发起高率 <20%' },
+  { key: 'stroke', name: '击球质量', desc: '高远 / 吊 / 杀的到位与击球点', bench: '高远球到位率 ≥70%' },
+  { key: 'placement', name: '落点控制', desc: '落点分布、线路执行与变化', bench: '目标区命中率 ≥65%' },
+  { key: 'footwork', name: '步法移动', desc: '启动、到位率、回中与重心', bench: '到位率 ≥80%' },
+  { key: 'error', name: '失误控制', desc: '主动 / 非受迫失误的类型与分布', bench: '非受迫失误占比 <35%' },
+  { key: 'tempo', name: '节奏掌控', desc: '回合拍数、击球频率、变速能力', bench: '平均回合 ≥5 拍' },
+  { key: 'stamina', name: '体能分配', desc: '强度曲线与后段质量衰减', bench: '后段衰减 <15%' }
+]
+
+// 发球 / 落点六区：奇数左半场、偶数右半场；1/2 网前，3/4 中场，5/6 后场
+const PLACEMENT_ZONES = [
+  { key: 1, name: '1区 左网前' }, { key: 2, name: '2区 右网前' },
+  { key: 3, name: '3区 左中场' }, { key: 4, name: '4区 右中场' },
+  { key: 5, name: '5区 左后场' }, { key: 6, name: '6区 右后场' }
+]
+
+// 落点纵向分区（用于统计前 / 中 / 后场比例）
+const COURT_AREAS = [
+  { key: 'front', name: '前场', zones: [1, 2], bench: '≥30%' },
+  { key: 'mid', name: '中场', zones: [3, 4], bench: '≤40%' },
+  { key: 'back', name: '后场', zones: [5, 6], bench: '≤40%' }
+]
+
+// 失误分类（专业统计口径）
+const ERROR_TYPES = [
+  { key: 'unforced', name: '非受迫失误', desc: '无压迫下自己打丢，优先压降' },
+  { key: 'forced', name: '受迫失误', desc: '被来球质量压制导致' },
+  { key: 'net', name: '下网', desc: '回球不过网，多与拍面 / 弧线有关' },
+  { key: 'out', name: '出界', desc: '落点越过边线底线，多与力度 / 落点意识有关' }
+]
+
+// 回合拍数分档（回合结构分析）
+const RALLY_BUCKETS = [
+  { key: 'r1_2', name: '1-2 拍', desc: '过短，多为发接发或主动失误' },
+  { key: 'r3_4', name: '3-4 拍', desc: '短回合' },
+  { key: 'r5_8', name: '5-8 拍', desc: '相持回合' },
+  { key: 'r9', name: '9 拍以上', desc: '多拍相持，体能与耐心体现' }
+]
+
+const DOMINANT_HANDS = ['右手', '左手']
+const LEVELS = ['新手', '进阶', '熟练']
+const FOCUS_TARGETS = ['提升稳定性', '增强进攻', '改善步法', '减少失误', '落点更刁', '提升体能']
+
+// 拍摄类型：单打 / 双打。用于锁定分析对象，避免多人场景认错人。
+const MATCH_TYPES = [
+  { key: 'singles', label: '单打', desc: '画面里只有你一个人在打' },
+  { key: 'doubles', label: '双打', desc: '画面里有多人，需标注哪一个是你要分析的' }
+]
+// 双打对象标注：靠可见特征锁定，不做人脸识别
+const SUBJECT_MARKS = ['靠近镜头', '远离镜头', '画面左侧', '画面右侧', '穿浅色上衣', '穿深色上衣', '戴帽子', '手持荧光拍']
+// 击球动作库：用于动作拆解（阶段分解 + 常见错误），定位到原视频切片
+const STROKE_ACTIONS = [
+  { key: 'serve', name: '发球' },
+  { key: 'clear', name: '高远球' },
+  { key: 'smash', name: '杀球' },
+  { key: 'drop', name: '吊球' },
+  { key: 'slice', name: '劈吊' },
+  { key: 'net', name: '网前搓放' },
+  { key: 'netKill', name: '网前扑球' },
+  { key: 'flat', name: '平抽挡' },
+  { key: 'receive', name: '接发 / 接杀' },
+  { key: 'footwork', name: '步法移动' }
+]
+
+// 自主复盘：反馈类别与强度（参照训练复盘习惯）
+const REVIEW_CATEGORIES = ['技术问题', '战术选择', '心态节奏', '体能状态', '教练提醒']
+const REVIEW_INTENSITIES = ['轻微', '中等', '强烈']
+
+const SCORE_LEVELS = [
+  { min: 9, label: '优秀' },
+  { min: 7, label: '良好' },
+  { min: 5, label: '合格' },
+  { min: 3, label: '待改进' },
+  { min: 0, label: '需重点改进' }
+]
+const CONFIDENCE_TAGS = ['清晰', '较可能', '存疑']
+
+const STATUS = {
+  PENDING_UPLOAD: '待上传', UPLOADING: '上传中', PARSING: '解析中',
+  ANALYZING: '分析中', PENDING_FOLLOWUP: '待追问', REPORTED: '已完成'
+}
+
+const SAFETY_FOOTER = '本诊断不构成医疗判断，如有疼痛请就医或咨询线下教练。'
+
+function levelOf(score) {
+  for (let i = 0; i < SCORE_LEVELS.length; i++) {
+    if (score >= SCORE_LEVELS[i].min) return SCORE_LEVELS[i].label
+  }
+  return '需重点改进'
+}
+function confTag(score) {
+  if (score >= 0.85) return '清晰'
+  if (score >= 0.60) return '较可能'
+  return '存疑'
+}
+function uid(prefix) {
+  return (prefix || 'id') + '_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e6).toString(36)
+}
+function zoneName(key) {
+  const z = PLACEMENT_ZONES.find(function (x) { return x.key === Number(key) })
+  return z ? z.name : ('未知区' + key)
+}
+
+module.exports = {
+  STORAGE, SETTINGS_KEY, DEFAULT_SETTINGS, ANALYSIS_MODE, SCENARIOS,
+  DIMENSIONS, PLACEMENT_ZONES, COURT_AREAS, ERROR_TYPES, RALLY_BUCKETS,
+  DOMINANT_HANDS, LEVELS, FOCUS_TARGETS, MATCH_TYPES, SUBJECT_MARKS, STROKE_ACTIONS,
+  REVIEW_CATEGORIES, REVIEW_INTENSITIES,
+  SCORE_LEVELS, CONFIDENCE_TAGS, STATUS, SAFETY_FOOTER,
+  levelOf, confTag, uid, zoneName
+}
+
+  });
+
+  define("./data/knowledge.js", function (module, exports, require) {
+// 个人技术诊断知识库
+// 每个维度含：量化基准、常见短板+原因链+纠正要点、多套分层训练法。
+// 口径：面向普通球友，数值为"参考基准"不是硬指标；看不到的一律标存疑，不臆断。
+
+const DIMENSIONS = {
+  serve: {
+    name: '发球',
+    benchmark: '网前球成功率 ≥80%，落点集中在 1/2 区，同一动作一致性高',
+    metrics: [
+      { name: '网前球成功率', unit: '%', bench: 80, dir: 'high', hint: '过网且贴网的网前球占比' },
+      { name: '落点集中度', unit: '%', bench: 70, dir: 'high', hint: '落在目标区的球占比' },
+      { name: '击球点高度', unit: 'cm', bench: 95, dir: 'near', hint: '相对地面，越接近腰腹稳定区越好' },
+      { name: '动作一致性', unit: '%', bench: 85, dir: 'high', hint: '准备与引拍动作的固定程度' }
+    ],
+    issues: [
+      { problem: '落点散、忽前忽后', cause: ['击球点高低不稳', '拍面角度每次不同', '缺少固定落点目标'], impact: 0.82, fix: '先固定击球点高度，再固定一个目标区，只发一个点练到稳定' },
+      { problem: '网前球过高被扑', cause: ['击球点偏低只能挑高', '搓球力度过大', '拍面没压住'], impact: 0.74, fix: '击球点提到腰部以上，用切击而非推送，让球贴网过' },
+      { problem: '发球下网', cause: ['弧线太平', '击球瞬间拍面下压过度', '注意力在用力不在过网'], impact: 0.70, fix: '先保证过网弧线，略抬高出球角度，再追求贴网' },
+      { problem: '动作忽快忽慢易被读', cause: ['发前准备动作不固定', '引拍幅度变化大'], impact: 0.55, fix: '固定准备姿势与引拍节奏，同一套动作发不同落点' }
+    ],
+    drills: [
+      { name: '定点贴网', type: '基础', how: '对面放一个目标框，只发 1 区或 2 区网前，每球记录过网高度是否低于网带 30cm', keyPoints: ['击球点固定在腰前', '拍面放松切击', '随挥短、动作收得住'], dosage: '每天 3 组 ×20 球，组间休息 90 秒，每周 4 天', selfCheck: '连续 2 组成功率 ≥80% 且无连续下网' },
+      { name: '双点切换', type: '进阶', how: '1 区 / 2 区交替发，每次发前先喊目标区再出手，记录命中率', keyPoints: ['动作一致、只变拍面', '眼睛看目标', '发球后立即回中'], dosage: '每天 3 组 ×20 球，每周 4 天', selfCheck: '双点命中率均 ≥70%' },
+      { name: '对抗发球', type: '专项', how: '让同伴站在网前准备扑球，你用贴网球与后场球抑制，统计被扑次数', keyPoints: ['落点避开对方站位', '动作不暴露意图', '发完立刻准备第三拍'], dosage: '每次训练 2 组 ×15 球，每周 2 次', selfCheck: '被扑次数明显下降，第三拍能衔接上' }
+    ]
+  },
+  receive: {
+    name: '接发',
+    benchmark: '启动不晚于球过网，回球起高率 <20%，不吃发球直接得分',
+    metrics: [
+      { name: '启动反应', unit: '分', bench: 8, dir: 'high', hint: '对方击球瞬间到开始移动' },
+      { name: '回球起高率', unit: '%', bench: 20, dir: 'low', hint: '回球过高被攻的比例' },
+      { name: '接发下网率', unit: '%', bench: 15, dir: 'low', hint: '接发球下网比例' },
+      { name: '主动处理比例', unit: '%', bench: 50, dir: 'high', hint: '能搓 / 推而非只挑的比例' }
+    ],
+    issues: [
+      { problem: '接发总起高球被攻', cause: ['重心没降', '拍面没正对来球', '只会挑不会搓 / 推'], impact: 0.84, fix: '接发前先降重心，拍面正对，优先搓放或推，把球压在网带附近' },
+      { problem: '启动慢半拍', cause: ['注意力在球不在发球动作', '站位过近或过远', '分腿垫步缺失'], impact: 0.78, fix: '对方触球瞬间做分腿垫步，站到能覆盖前后的位置' },
+      { problem: '接发下网', cause: ['击球点太低还在向上够', '急于加力', '拍面角度过闭'], impact: 0.72, fix: '击球点尽量在身前高于网带，放松拍面借力回球' },
+      { problem: '接发线路单一', cause: ['只会回一个方向', '不看对方站位'], impact: 0.52, fix: '接发前扫一眼对方站位，回其空档，固定两套线路交替用' }
+    ],
+    drills: [
+      { name: '搓推二选一', type: '基础', how: '同伴连续发网前球 30 球，你交替用搓放与推球，要求回球不过网高', keyPoints: ['降重心迎球', '拍面正对', '击球点在身前'], dosage: '每天 2 组 ×30 球，每周 3~4 天', selfCheck: '回球起高率 <20%' },
+      { name: '第三拍衔接', type: '进阶', how: '搓放后立即上网封、推后场后立即回中，两种各 15 球', keyPoints: ['接完就启动', '回位到位再下一拍', '线路有预案'], dosage: '每次训练 2 组 ×30 球，每周 3 次', selfCheck: '能稳定衔接第三拍、不慌乱' },
+      { name: '读发球', type: '专项', how: '同伴用同一动作发不同落点，你只看触球瞬间判断，统计判断正确率', keyPoints: ['盯拍面触球', '不提前启动', '分腿垫步蓄力'], dosage: '每次训练 2 组 ×20 球，每周 2 次', selfCheck: '判断正确率 ≥70%' }
+    ]
+  },
+  stroke: {
+    name: '击球质量',
+    benchmark: '高远球到底线前一步，杀球有速度且落点可控，击球点在身体前上方',
+    metrics: [
+      { name: '高远球到位率', unit: '%', bench: 70, dir: 'high', hint: '球落到对方底线前一米内' },
+      { name: '杀球落点命中', unit: '%', bench: 60, dir: 'high', hint: '杀球落在指定区域' },
+      { name: '击球点位置', unit: '分', bench: 8, dir: 'high', hint: '是否在身体前上方最高点' },
+      { name: '拍面端正度', unit: '%', bench: 85, dir: 'high', hint: '触球瞬间拍面正对出球方向' }
+    ],
+    issues: [
+      { problem: '高远球到不了后场', cause: ['击球点不是最高点', '只用手臂没有转体发力', '发力顺序颠倒'], impact: 0.86, fix: '先在最高点击球，再用蹬地—转体—挥臂的顺序把力量传上去' },
+      { problem: '杀球有力但不准 / 易下网', cause: ['击球点偏后', '压腕过度', '只求力量不管落点'], impact: 0.79, fix: '击球点移到前上方，减少压腕，先保证落在场内再加速' },
+      { problem: '吊球动作暴露意图', cause: ['切拍时机晚', '引拍与高远球不一致'], impact: 0.66, fix: '吊球引拍前期与高远球完全一致，最后瞬间再切拍' },
+      { problem: '击球点总在身后', cause: ['侧身不到位', '追着球跑', '判断启动晚'], impact: 0.81, fix: '提前侧身到位，让球落在身体前上方，宁可先到位再打' }
+    ],
+    drills: [
+      { name: '高远到位', type: '基础', how: '两人对拉高远球 20 回合，要求球过对方底线前一步；记录到位球数', keyPoints: ['最高点击球', '转体带动手臂', '击完回中'], dosage: '每次 3 组 ×20 球，每周 3 天', selfCheck: '连续 10 球到位' },
+      { name: '点落杀吊', type: '进阶', how: '高远两拍后接一拍杀或吊，落点指定前场两角 / 后场两角，各 10 组', keyPoints: ['前期动作一致', '落点先于力量', '击球点在前上方'], dosage: '每次 4 组 ×10 球，杀球单日 ≤60 次', selfCheck: '落点命中率 ≥60% 且肩腕无痛' },
+      { name: '多拍相持', type: '专项', how: '连续相持 8 拍以上，第 8 拍主动变速进攻，统计成功回合', keyPoints: ['相持中保持质量', '抓对方回球偏高', '变速有突然性'], dosage: '每次 3 组 ×8 回合，每周 3 次', selfCheck: '能稳定打出 8 拍以上再进攻' }
+    ]
+  },
+  placement: {
+    name: '落点控制',
+    benchmark: '目标区命中率 ≥65%，能打出直线与斜线组合，前中后场分布合理',
+    metrics: [
+      { name: '目标区命中率', unit: '%', bench: 65, dir: 'high', hint: '打向预定分区的球占比' },
+      { name: '前场占比', unit: '%', bench: 30, dir: 'near', hint: '1/2 区落点比例' },
+      { name: '线路变化度', unit: '分', bench: 7, dir: 'high', hint: '直线 / 斜线使用的丰富程度' },
+      { name: '边线利用', unit: '%', bench: 25, dir: 'high', hint: '压边线球占比' }
+    ],
+    issues: [
+      { problem: '落点总在中场被反打', cause: ['没有明确落点目标', '出球弧线偏高给时间', '击球点不稳'], impact: 0.83, fix: '每拍出球前先指定目标区，压低弧线，把球打到前场或底线两角' },
+      { problem: '线路单一只会直线', cause: ['习惯性挥拍方向固定', '不看对方站位', '缺少斜线练习'], impact: 0.69, fix: '固定练两套线路，击球前看对方站位再决定方向' },
+      { problem: '想打角却出界', cause: ['力度与落点不匹配', '拍面控制不足'], impact: 0.64, fix: '先减小力度保证落在界内，再逐步加力压线' }
+    ],
+    drills: [
+      { name: '六区喊点', type: '基础', how: '把对方场地划六区，每次击球前先喊目标区再打，记录命中率', keyPoints: ['先看再喊', '出球弧线压低', '击球点稳定'], dosage: '每次 3 组 ×15 球，每周 3~4 天', selfCheck: '目标区命中率 ≥65%' },
+      { name: '直斜组合', type: '进阶', how: '同一直线 / 斜线组合重复 10 球，再随机切换，统计命中率', keyPoints: ['动作一致只变方向', '拍面控制', '观察站位'], dosage: '每次 3 组 ×20 球，每周 3 次', selfCheck: '能连续打出直线与斜线各 5 球' },
+      { name: '压线训练', type: '专项', how: '目标是边线内 20cm，用多球重复，统计压线成功率与出界数', keyPoints: ['力度可控', '拍面稳定', '宁可稍内不冒进'], dosage: '每次 3 组 ×15 球，每周 2 次', selfCheck: '压线成功 ≥25% 且出界 <10%' }
+    ]
+  },
+  footwork: {
+    name: '步法移动',
+    benchmark: '击球到位率 ≥80%、每次击球后回中、重心平稳不起伏过大',
+    metrics: [
+      { name: '到位率', unit: '%', bench: 80, dir: 'high', hint: '能在舒适位置击球的回合占比' },
+      { name: '回中率', unit: '%', bench: 85, dir: 'high', hint: '击球后回到中心位的比例' },
+      { name: '启动时间', unit: '分', bench: 8, dir: 'high', hint: '判断到启动的快慢' },
+      { name: '重心起伏', unit: '分', bench: 7, dir: 'high', hint: '移动中重心平稳程度，越高越稳' }
+    ],
+    issues: [
+      { problem: '到位慢、总在追球', cause: ['启动晚（等球落地才动）', '并步交叉步不熟', '站位重心过高'], impact: 0.88, fix: '对方触球就启动，用并步 + 交叉步组合，重心压低' },
+      { problem: '击球后不回中', cause: ['注意力跟着球走', '体力下降后省略回位', '没有回中习惯'], impact: 0.82, fix: '把回中当成动作的一部分，击完立刻回中心踩线' },
+      { problem: '重心起伏大、移动费力', cause: ['步幅过大', '脚跟先着地', '膝踝缓冲不足'], impact: 0.71, fix: '缩小步幅、前脚掌着地、屈膝缓冲，保持重心平稳' },
+      { problem: '反手区 / 后场是盲区', cause: ['习惯性侧身不足', '转身启动慢'], impact: 0.73, fix: '多练反手区启动与后场退步，提前侧身到位' }
+    ],
+    drills: [
+      { name: '六点步法', type: '基础', how: '六点位置依次移动击球后回中，每组计时，要求每次踩线回中', keyPoints: ['触球即启动', '回中踩线', '重心压低'], dosage: '每次 4 组 ×6 点，组间休息 90 秒，每周 3 天', selfCheck: '连续 2 组到位率 ≥80%' },
+      { name: '随机多球', type: '进阶', how: '同伴随机向六区喂 30 球，统计到位率与回中率，低于 70% 加练', keyPoints: ['判断快', '步法组合熟练', '击完回中'], dosage: '每次 2 组 ×30 球，每周 3 次', selfCheck: '到位率与回中率均 ≥80%' },
+      { name: '疲劳步法', type: '专项', how: '先做 30 秒折返跑再接多球步法，模拟后段疲劳下到位', keyPoints: ['疲劳下仍回中', '步幅不散', '呼吸节奏'], dosage: '每次 3 组，每周 2 次', selfCheck: '后段到位率衰减 <15%' }
+    ]
+  },
+  error: {
+    name: '失误控制',
+    benchmark: '非受迫失误占比 <35%，主动失误集中在可承受范围',
+    metrics: [
+      { name: '非受迫失误占比', unit: '%', bench: 35, dir: 'low', hint: '无压迫下自己打丢的比例' },
+      { name: '下网率', unit: '%', bench: 15, dir: 'low', hint: '回球下网占比' },
+      { name: '出界率', unit: '%', bench: 12, dir: 'low', hint: '回球出界占比' },
+      { name: '受迫失误占比', unit: '%', bench: 30, dir: 'near', hint: '被压制导致的失误，过高说明回球质量差' }
+    ],
+    issues: [
+      { problem: '非受迫失误偏多', cause: ['主动进攻时机过早', '追求力量忽视稳定', '关键分心态急躁'], impact: 0.90, fix: '先保证把球回到场内，稳定性到位再追求制胜球' },
+      { problem: '下网集中', cause: ['拍面过闭', '弧线太平', '击球点太低'], impact: 0.77, fix: '抬高击球点、放松拍面、给足过网弧线' },
+      { problem: '出界集中', cause: ['力度控制差', '落点意识弱', '仰角过大'], impact: 0.72, fix: '降低出球力度与仰角，目标定在场内而非压线' },
+      { problem: '受迫失误多', cause: ['来球质量判断慢', '回球质量低被连续压制'], impact: 0.68, fix: '先提高回球质量与落点，把被动回合转成相持' }
+    ],
+    drills: [
+      { name: '零失误小局', type: '基础', how: '11 分制只求把球回到场内，不追求制胜，用纸笔记录每次失误类型', keyPoints: ['优先稳定', '失误类型当场记', '控制情绪'], dosage: '每次训练 2 局，每周 2~3 次', selfCheck: '单局非受迫失误 ≤3 次' },
+      { name: '弧线校正', type: '进阶', how: '针对下网 / 出界，各练 30 球，刻意调整拍面与弧线并统计变化', keyPoints: ['抬高击球点', '给足过网高度', '力度可控'], dosage: '每次 2 组 ×30 球，每周 3 次', selfCheck: '对应失误率明显下降' },
+      { name: '压力局', type: '专项', how: '设 8:8 开局打关键分，统计失误是否集中，练关键分的选择', keyPoints: ['选稳妥线路', '放慢节奏', '一拍一拍打'], dosage: '每次训练 3 局关键分，每周 2 次', selfCheck: '关键分失误不高于开局' }
+    ]
+  },
+  tempo: {
+    name: '节奏掌控',
+    benchmark: '平均回合 ≥5 拍，能主动变速，被调动时回球不过高',
+    metrics: [
+      { name: '平均回合拍数', unit: '拍', bench: 5, dir: 'high', hint: '每分平均击球拍数' },
+      { name: '击球频率', unit: '次/分', bench: 28, dir: 'near', hint: '过高可能因回合短，过低可能节奏慢' },
+      { name: '主动变速次数', unit: '次', bench: 5, dir: 'high', hint: '一段视频内主动改变节奏的次数' },
+      { name: '短回合占比', unit: '%', bench: 40, dir: 'low', hint: '1-2 拍就结束的比例' }
+    ],
+    issues: [
+      { problem: '全程一个节奏被牵着走', cause: ['不会主动变速', '回球弧线雷同', '缺少节奏变化意识'], impact: 0.75, fix: '每 4 拍刻意变一次快慢，用弧线和落点变化打破对方节奏' },
+      { problem: '回合过短就失误', cause: ['急于进攻', '相持耐心不足', '回球质量不稳'], impact: 0.80, fix: '先保证相持 5 拍以上再找机会，别急着制胜' },
+      { problem: '被调动时回球过高', cause: ['重心不到位', '只求过网', '缺乏防守过渡技术'], impact: 0.70, fix: '到位后压低回球，用挑球 / 平抽做过渡而非起高' }
+    ],
+    drills: [
+      { name: '相持耐心', type: '基础', how: '多球相持练习，强制打满 8 拍再找机会，统计失误回合', keyPoints: ['回球质量稳定', '耐心相持', '抓机会再变速'], dosage: '每次 3 组 ×8 回合，每周 3 天', selfCheck: '连续 2 组打满 8 拍的回合 ≥6' },
+      { name: '强制变速', type: '进阶', how: '每 4 拍强制变速一次（慢—慢—快—慢），统计主动变速回合', keyPoints: ['变速有突然性', '动作不提前暴露', '落点配合'], dosage: '每次 3 组 ×10 回合，每周 3 次', selfCheck: '主动变速 ≥5 次且回合稳定' },
+      { name: '防守过渡', type: '专项', how: '同伴连续攻你反手位，你用压低的回球过渡并找反击机会', keyPoints: ['重心到位', '回球压低', '不盲目起高'], dosage: '每次 3 组 ×10 球，每周 2 次', selfCheck: '被攻回合回球起高率 <25%' }
+    ]
+  },
+  stamina: {
+    name: '体能分配',
+    benchmark: '后段强度衰减 <15%，高强度回合占比合理，恢复充分',
+    metrics: [
+      { name: '高强度回合占比', unit: '%', bench: 35, dir: 'near', hint: '高强度回合占总回合比例' },
+      { name: '后段强度衰减', unit: '%', bench: 15, dir: 'low', hint: '末段相对开端的强度下降' },
+      { name: '后段到位率', unit: '%', bench: 75, dir: 'high', hint: '末段仍能到位的比例' },
+      { name: '恢复间隔', unit: '分', bench: 2, dir: 'high', hint: '两组高强度间的恢复时长，越充分越好' }
+    ],
+    issues: [
+      { problem: '后半段动作明显变形', cause: ['体能储备不足', '强度分配前高后低', '下肢力量与缓冲不足'], impact: 0.83, fix: '前段控制强度，加强下肢力量，疲劳时先保动作不变形' },
+      { problem: '连续多拍后回位变慢', cause: ['心肺恢复慢', '步法效率低浪费体力', '间歇不足'], impact: 0.76, fix: '提高步法效率、保证组间恢复，练间歇性心肺' },
+      { problem: '疲劳时失误陡增', cause: ['注意力下降', '动作一致性丢失'], impact: 0.74, fix: '疲劳时简化动作、优先稳定，把风险球改成安全球' }
+    ],
+    drills: [
+      { name: '间歇训练', type: '基础', how: '高强度 30 秒 + 慢走 60 秒做 8 组，记录后半段击球质量', keyPoints: ['强度分明', '间歇充分', '末段动作保持'], dosage: '每周 2~3 次，保证睡眠与营养', selfCheck: '后段动作不变形、无持续疼痛' },
+      { name: '模拟比赛', type: '进阶', how: '连打 3 局，每局末段统计到位率与失误，与开局对比', keyPoints: ['分配体力', '局间调整', '末段专注'], dosage: '每周 1~2 次完整模拟', selfCheck: '后段到位率衰减 <15%' },
+      { name: '下肢力量', type: '专项', how: '深蹲、弓步、侧向跳各 3 组，强化缓冲与启动力量', keyPoints: ['屈膝缓冲', '核心稳定', '循序渐进'], dosage: '每周 2 次，组间充分休息', selfCheck: '移动更省力、膝踝无不适' }
+    ]
+  }
+}
+
+// 动作阶段拆解库：覆盖杀球 / 高远 / 劈吊 / 网前等单项技术，每个动作拆成若干阶段，
+// 逐段给"该做到（亮点）"与"常见错误（需改进）"。切片时间为估算，接真实模型后由模型返回精确值。
+const BREAKDOWN = {
+  serve: {
+    name: '发球', dim: 'serve',
+    phases: [
+      { name: '准备站位', good: '双脚前后开立，重心在前脚，非持拍手扶球稳定', bad: '站位过平、重心后坐，发球前身体晃动' },
+      { name: '引拍', good: '引拍幅度小而固定，拍面放松', bad: '引拍忽大忽小，动作暴露落点意图' },
+      { name: '击球瞬间', good: '击球点在腰前上方，拍面切击贴网过', bad: '击球点偏低导致挑高、拍面下压过度下网' },
+      { name: '随挥', good: '随挥短、动作收得住', bad: '随挥过大动作变形，来不及回位' },
+      { name: '回位', good: '发完立即回中心、准备第三拍', bad: '发完站着看球，被对手直接反打' }
+    ]
+  },
+  clear: {
+    name: '高远球', dim: 'stroke',
+    phases: [
+      { name: '侧身到位', good: '提前侧身，让球落在身体前上方', bad: '追着球跑、击球点落在身后' },
+      { name: '引拍蓄力', good: '蹬地转体带动手臂，引拍充分', bad: '只用手臂发力，没有转体' },
+      { name: '最高点击球', good: '在最高点爆发击球，拍面正对', bad: '击球点偏低或偏后，球到不了后场' },
+      { name: '随挥下落', good: '随挥自然下落，重心跟上', bad: '击完僵住，重心丢失' },
+      { name: '回中', good: '击完回中心位', bad: '停留在原地，下一拍被动' }
+    ]
+  },
+  smash: {
+    name: '杀球', dim: 'stroke',
+    phases: [
+      { name: '侧身起跳', good: '侧身到位后起跳，起跳时机与来球匹配', bad: '没侧身就起跳、跳早跳晚' },
+      { name: '后仰引拍', good: '身体后仰成弓，拍面背后引充分', bad: '引拍不足、只抡手臂' },
+      { name: '高点压腕', good: '最高点触球、发力顺序蹬地—转体—收腹—压腕', bad: '压腕过度下网、击球点偏后' },
+      { name: '随挥落地', good: '随挥向左下方，屈膝缓冲落地', bad: '落地直腿，膝踝受冲击' },
+      { name: '回中', good: '落地即回中，准备下一拍', bad: '落地后站定看球' }
+    ]
+  },
+  drop: {
+    name: '吊球', dim: 'stroke',
+    phases: [
+      { name: '到位', good: '侧身到位、击球点在身体前上方', bad: '到位不足、勉强出手' },
+      { name: '引拍一致', good: '引拍前期与高远球完全一致，掩护意图', bad: '引拍就暴露吊球意图' },
+      { name: '切拍出手', good: '最后瞬间切拍、压住弧线贴网', bad: '切拍时机晚、球过网太高被扑' },
+      { name: '随挥', good: '随挥方向控制落点', bad: '随挥随意、落点失控' },
+      { name: '回中', good: '击完上网或回中准备封网', bad: '吊完站后场' }
+    ]
+  },
+  slice: {
+    name: '劈吊', dim: 'stroke',
+    phases: [
+      { name: '侧身到位', good: '提前侧身，拍面与身体保持自然角度', bad: '侧身不足、身体挡住击球线路' },
+      { name: '引拍一致', good: '引拍与高远球 / 杀球前期一致，不暴露意图', bad: '引拍时就切拍，意图提前暴露' },
+      { name: '切击瞬间', good: '触球瞬间切拍面，球贴网斜线飞行、带旋转', bad: '切拍过早球下网、过晚球过网高被扑' },
+      { name: '随挥控制', good: '随挥短而稳，控制斜线落点在前场两角', bad: '随挥过大、落点飘忽出界' },
+      { name: '回中', good: '击完立即上网或回中', bad: '原地看球、被反打直线' }
+    ]
+  },
+  net: {
+    name: '网前搓放', dim: 'placement',
+    phases: [
+      { name: '上网步法', good: '垫步加蹬步上网，最后一步大、重心下降', bad: '步碎、重心高、够着打' },
+      { name: '伸拍迎球', good: '拍面在身前迎球、击球点尽量高', bad: '击球点太低、球已下落才够' },
+      { name: '搓切击球', good: '拍面切击、让球翻滚贴网过', bad: '推送过度球过高、下压过度下网' },
+      { name: '收拍', good: '收拍快、动作小，便于连续封网', bad: '动作大、恢复慢' },
+      { name: '回中', good: '封网后回中', bad: '滞留在网前' }
+    ]
+  },
+  netKill: {
+    name: '网前扑球', dim: 'receive',
+    phases: [
+      { name: '上网判断', good: '判断对方回球偏高，快速上网并在网前高点准备', bad: '启动慢、球已落到网带以下才够' },
+      { name: '高点迎球', good: '击球点在网带以上，拍面前压', bad: '击球点低于网带，容易下网或触网' },
+      { name: '扑压出手', good: '短促下压、落点对准对方空档', bad: '动作大、力度失控出界' },
+      { name: '收拍缓冲', good: '收拍快、落地屈膝缓冲', bad: '扑完冲网、身体失去平衡' },
+      { name: '回中', good: '立即回中准备下一拍', bad: '滞留网前被挑后场' }
+    ]
+  },
+  flat: {
+    name: '平抽挡', dim: 'tempo',
+    phases: [
+      { name: '降重心站位', good: '重心下降、拍面举在身前，便于快速挥拍', bad: '站位过高、拍面垂下来不及起拍' },
+      { name: '判断来球', good: '盯住来球弧度，提前判断落点', bad: '等球到身前才反应' },
+      { name: '快速平抽', good: '前臂带动、拍面正对，回球压低平快', bad: '只抡大臂、回球起高被拦' },
+      { name: '连续衔接', good: '击完迅速还原拍面，准备下一拍', bad: '击完拍子落下、连续相持断档' }
+    ]
+  },
+  receive: {
+    name: '接发 / 接杀', dim: 'receive',
+    phases: [
+      { name: '分腿垫步', good: '对方触球瞬间分腿垫步启动', bad: '站死等球、启动慢半拍' },
+      { name: '降重心判断', good: '重心下降、拍面正对来球方向', bad: '重心过高、拍面没对准' },
+      { name: '搓推 / 挡网', good: '优先搓放或推球，把球压在网带附近', bad: '只会挑高球，直接送给对方进攻' },
+      { name: '第三拍衔接', good: '接完立即启动，准备第三拍', bad: '接完站着看球，被连续压制' }
+    ]
+  },
+  footwork: {
+    name: '步法移动', dim: 'footwork',
+    phases: [
+      { name: '判断启动', good: '对方触球瞬间启动、分腿垫步', bad: '等球落地才动、启动慢半拍' },
+      { name: '并步/交叉步', good: '近并步远交叉步，重心压低', bad: '步幅过大、脚跟先着地' },
+      { name: '到位击球', good: '提前到位、在舒适点击球', bad: '追球击球、重心起伏大' },
+      { name: '回中', good: '击完立即回中心踩线', bad: '击完站着看球、不回位' }
+    ]
+  }
+}
+
+function get(key) {
+  return DIMENSIONS[key] || { name: key, benchmark: '', metrics: [], issues: [], drills: [] }
+}
+function getBreakdown(key) {
+  return BREAKDOWN[key] || null
+}
+
+module.exports = { DIMENSIONS, BREAKDOWN, get, getBreakdown }
+
+  });
+
+  define("./utils/util.js", function (module, exports, require) {
+function pad(n) { return n < 10 ? '0' + n : '' + n }
+
+function fmtTime(ts) {
+  if (!ts) return ''
+  const d = new Date(ts)
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
+}
+
+function fmtDuration(sec) {
+  if (!sec && sec !== 0) return '未知'
+  const s = Math.round(sec)
+  return pad(Math.floor(s / 60)) + ':' + pad(s % 60)
+}
+
+function toast(title, icon) {
+  wx.showToast({ title: title, icon: icon || 'none', duration: 1800 })
+}
+
+function confirm(content, title) {
+  return new Promise(function (resolve) {
+    wx.showModal({
+      title: title || '提示',
+      content: content,
+      success: function (res) { resolve(!!res.confirm) },
+      fail: function () { resolve(false) }
+    })
+  })
+}
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v))
+}
+
+function round(v, n) {
+  const p = Math.pow(10, n || 1)
+  return Math.round(v * p) / p
+}
+
+// chooseMedia 失败：取消选择不打扰，其余给出可操作提示（不再静默吞错）
+function mediaFail(err) {
+  const m = (err && err.errMsg) || ''
+  if (/cancel/i.test(m)) return
+  if (/privacy|auth|授权/i.test(m)) { toast('请先同意隐私授权后再选视频'); return }
+  if (/deny|refuse|permission|权限/i.test(m)) { toast('请在系统设置里允许访问相册'); return }
+  toast('打不开选片，请稍后重试')
+}
+
+module.exports = { pad, fmtTime, fmtDuration, toast, confirm, clamp, round, mediaFail }
+
+  });
+
+  define("./utils/analyzer.js", function (module, exports, require) {
+// 个人球技数据诊断引擎
+// 单一入口：产出概览数据条、八项指标表、落点六区、场地分布、失误与回合结构、
+// 强度曲线、短板归因、四周训练方案。demo 模式由规则引擎生成，真实模式由后端产出同结构 JSON。
+
+const C = require('./contract.js')
+const K = require('../data/knowledge.js')
+const U = require('./util.js')
+
+function hash(str) {
+  let h = 0
+  for (let i = 0; i < (str || '').length; i++) h = (h * 31 + str.charCodeAt(i)) % 9973
+  return h
+}
+function rnd(seed, min, max) {
+  return min + (hash(seed) % Math.round((max - min) * 10)) / 10
+}
+function scenarioBias(scenario, key) {
+  if (scenario === 'serve') return key === 'serve' ? 0.8 : -0.3
+  if (scenario === 'footwork') return key === 'footwork' ? 0.9 : -0.2
+  if (scenario === 'match') return (key === 'error' || key === 'stamina') ? -0.7 : -0.1
+  return 0
+}
+
+// 指标判定：把实际值与参考基准比较，输出可展示的判定文字
+function judge(value, bench, dir) {
+  if (dir === 'high') {
+    if (value >= bench * 1.1) return { text: '达标', tone: 'green' }
+    if (value >= bench * 0.85) return { text: '接近', tone: 'amber' }
+    return { text: '偏低', tone: 'red' }
+  }
+  if (dir === 'low') {
+    if (value <= bench * 0.85) return { text: '达标', tone: 'green' }
+    if (value <= bench * 1.15) return { text: '接近', tone: 'amber' }
+    return { text: '偏高', tone: 'red' }
+  }
+  const dev = Math.abs(value - bench) / Math.max(bench, 1)
+  if (dev <= 0.2) return { text: '合理', tone: 'green' }
+  if (dev <= 0.4) return { text: '略偏', tone: 'amber' }
+  return { text: '偏离', tone: 'red' }
+}
+function benchText(bench, dir, unit) {
+  const pre = dir === 'high' ? '≥' : (dir === 'low' ? '≤' : '≈')
+  return pre + bench + (unit || '')
+}
+
+function makeIndicator(dim, level, scenario, goal) {
+  const levelBias = { '新手': -1.4, '进阶': 0.4, '熟练': 1.7 }[level] || 0
+  const goalBias = goal && dim.key.indexOf(goal.slice(0, 1)) >= 0 ? 0.4 : 0
+  const score = U.clamp(U.round(5.2 + rnd('score' + dim.key, 0, 3.4) + levelBias + scenarioBias(scenario, dim.key) + goalBias, 1), 1.0, 9.8)
+  const conf = U.clamp(U.round(0.62 + rnd('conf' + dim.key, 0, 0.34), 2), 0.58, 0.97)
+  const k = K.get(dim.key)
+  const pool = (k.issues || []).slice().sort(function (a, b) { return b.impact - a.impact })
+  const problem = pool.length ? pool[hash(dim.key + level) % Math.min(pool.length, 3)] : { problem: '细节待观察', cause: ['需补充多角度画面'], impact: 0.5, fix: '补充画面后重新诊断' }
+
+  const metrics = (k.metrics || []).map(function (m) {
+    const span = m.dir === 'low' ? m.bench * 0.9 : m.bench * 1.5
+    const value = U.round(rnd('metric' + dim.key + m.name + level, Math.max(1, m.bench * 0.4), span), m.unit === '拍' || m.unit === '次/分' || m.unit === 'cm' || m.unit === '分' ? 0 : 0)
+    const j = judge(value, m.bench, m.dir)
+    return {
+      name: m.name,
+      value: value,
+      unit: m.unit || '',
+      valueText: value + (m.unit || ''),
+      bench: m.bench,
+      benchText: benchText(m.bench, m.dir, m.unit),
+      judge: j.text,
+      tone: j.tone,
+      hint: m.hint || ''
+    }
+  })
+
+  return {
+    key: dim.key,
+    name: dim.name,
+    score: score,
+    level: C.levelOf(score),
+    grade: score >= 7 ? '稳' : (score >= 5 ? '中' : '待强'),
+    confidence: conf,
+    confTag: C.confTag(conf),
+    benchmark: k.benchmark || dim.bench,
+    metrics: metrics,
+    problem: problem.problem,
+    fix: problem.fix || '',
+    impact: problem.impact,
+    evidence: '画面可见' + dim.name + '相关环节：' + problem.problem
+  }
+}
+
+// 落点六区矩阵 + 前中后场分布
+function buildPlacement(scenario, level) {
+  const total = 18 + Math.round(rnd('total' + scenario + level, 0, 10))
+  const weights = scenario === 'match' ? [2, 1, 3, 3, 5, 4] : [4, 3, 3, 3, 3, 2]
+  const raw = weights.map(function (w, i) { return w + (hash('zone' + i + level) % 3) })
+  const sum = raw.reduce(function (a, b) { return a + b }, 0)
+  const zones = C.PLACEMENT_ZONES.map(function (z, i) {
+    const count = Math.round(raw[i] / sum * total)
+    return { zone: z.key, name: z.name, short: z.name.split(' ')[1], count: count, ratio: U.round(count / total * 100, 0) }
+  })
+  const areas = C.COURT_AREAS.map(function (a) {
+    const n = a.zones.reduce(function (s, z) { return s + (zones.find(function (x) { return x.zone === z }) || { count: 0 }).count }, 0)
+    const ratio = U.round(n / total * 100, 0)
+    return { key: a.key, name: a.name, count: n, ratio: ratio, ratioText: ratio + '%', bench: a.bench }
+  })
+  const top = zones.slice().sort(function (a, b) { return b.count - a.count })[0]
+  const front = areas.find(function (a) { return a.key === 'front' }).ratio
+  const mid = areas.find(function (a) { return a.key === 'mid' }).ratio
+  return {
+    total: total,
+    zones: zones,
+    areas: areas,
+    dominantZone: top ? top.name : '无明显集中',
+    frontRatio: front,
+    midRatio: mid,
+    variety: U.clamp(U.round(rnd('variety' + level, 2, 5), 0), 1, 6),
+    note: mid > 40 ? '中场落点偏多（' + mid + '%），容易被对方反打，建议把球更多送到网前与底线两角' : '落点分布较均衡，可继续拉开 1/2 区与 5/6 区的比例'
+  }
+}
+
+// 失误统计（含参考基准）
+function buildErrors(level, scenario, indicators) {
+  const errorScore = (indicators.find(function (d) { return d.key === 'error' }) || {}).score || 5
+  const total = 14 + Math.round(rnd('errtotal' + level + scenario, 0, 10))
+  const unforcedRatio = U.clamp(U.round(0.55 - (errorScore - 5) * 0.05 + (scenario === 'match' ? 0.08 : 0), 2), 0.2, 0.75)
+  const unforced = Math.round(total * unforcedRatio)
+  const forced = Math.round((total - unforced) * 0.55)
+  const net = Math.max(1, total - unforced - forced - 2)
+  const out = Math.max(0, total - unforced - forced - net)
+  const benches = { unforced: 35, forced: 30, net: 15, out: 12 }
+  const items = [
+    { key: 'unforced', name: '非受迫失误', count: unforced, ratio: U.round(unforced / total * 100, 0) },
+    { key: 'forced', name: '受迫失误', count: forced, ratio: U.round(forced / total * 100, 0) },
+    { key: 'net', name: '下网', count: net, ratio: U.round(net / total * 100, 0) },
+    { key: 'out', name: '出界', count: out, ratio: U.round(out / total * 100, 0) }
+  ].map(function (it) {
+    const j = judge(it.ratio, benches[it.key], 'low')
+    return Object.assign({}, it, { ratioText: it.ratio + '%', benchText: '≤' + benches[it.key] + '%', judge: j.text, tone: j.tone })
+  })
+  return {
+    total: total,
+    items: items,
+    unforcedRatio: U.round(unforcedRatio * 100, 0),
+    topType: '非受迫失误',
+    note: '非受迫失误占比 ' + U.round(unforcedRatio * 100, 0) + '%，优先压降主动送分，而非追求制胜球'
+  }
+}
+
+// 回合结构 + 强度曲线
+// 口径：先由视频时长 × 击球频率估算总击球数，再按水平/场景推算回合数与平均拍数，
+// 最后由平均拍数推导各档占比。各数字彼此自洽，避免拍数与回合分档对不上。
+function buildTempoStamina(level, scenario, videoDuration, frame) {
+  const dur = videoDuration || 60
+
+  // 有本地逐帧结果时，回合/拍数/强度全部改用实测值，不再估算
+  if (frame && frame.ok && frame.metrics && (frame.segments || []).length) {
+    const m = frame.metrics
+    const curve = frame.segments.map(function (s) {
+      return { seg: s.seg, time: s.time, intensity: s.intensity }
+    })
+    const buckets = C.RALLY_BUCKETS.map(function (b, i) {
+      const src = (m.buckets || [])[i] || { ratio: 0 }
+      return { key: b.key, name: b.name, desc: b.desc, ratio: src.ratio, ratioText: src.ratio + '%' }
+    })
+    const shortRatio = (buckets[0].ratio || 0) + (buckets[1].ratio || 0)
+    return {
+      rally: {
+        totalShots: m.totalShots,
+        totalRallies: m.rallyCount,
+        avgShots: m.avgShots,
+        buckets: buckets,
+        shortRatio: shortRatio,
+        note: shortRatio > 55
+          ? '短回合占比 ' + shortRatio + '%，说明多数球在 4 拍内结束，先把发接发和第三拍稳定性练住'
+          : '回合结构较完整，平均每回合 ' + m.avgShots + ' 拍，可继续练中后段的主动变速',
+        estimateBasis: '本机人物追踪：解码 ' + frame.frameCount + ' 帧 → ' + frame.sampleCount +
+          ' 个采样点 → 追踪率 ' + Math.round((m.trackRatio || 0) * 100) + '% → 检测到 ' + m.peakCount + ' 次动作峰值 → 切分 ' + m.rallyCount + ' 个回合'
+      },
+      tempo: {
+        avgRallyShots: m.avgShots,
+        shotsPerMin: m.shotsPerMin,
+        changePaceCount: m.movement ? Math.max(0, m.movement.explosiveCount) : Math.max(1, Math.round(m.rallyCount / 3)),
+        note: '击球频率取自人物区域内的动作峰值，镜头移动与画面外的变化不计入'
+      },
+      stamina: {
+        curve: curve,
+        decayPct: m.decayPct,
+        highIntensityRatio: m.activeRatio,
+        note: m.decayPct > 15
+          ? '后段强度衰减 ' + m.decayPct + '%，实测活跃时长占比 ' + m.activeRatio + '%，建议加间歇训练与回位效率'
+          : '实测后段衰减 ' + m.decayPct + '%，体能分配较均衡，后半段质量保持良好'
+      }
+    }
+  }
+
+  const segCount = 5
+  const base = U.round(rnd('tempo' + level + scenario, 42, 78), 0)
+  const curve = []
+  for (let i = 0; i < segCount; i++) {
+    const decay = scenario === 'match' ? i * 4 : i * 1.5
+    curve.push({ seg: i + 1, time: Math.round(dur * i / segCount) + 's', intensity: U.clamp(U.round(base - decay + rnd('seg' + i + level, -6, 6), 0), 20, 98) })
+  }
+  const first = curve[0].intensity
+  const last = curve[curve.length - 1].intensity
+  const decayPct = U.round(Math.max(0, (first - last) / Math.max(first, 1) * 100), 0)
+
+  // 1) 击球频率 → 总击球数
+  const spmBase = { '新手': 20, '进阶': 27, '熟练': 33 }[level] || 25
+  const spmAdj = scenario === 'match' ? 4 : (scenario === 'footwork' ? -3 : (scenario === 'serve' ? -2 : 0))
+  const shotsPerMin = U.clamp(U.round(spmBase + spmAdj + rnd('spm' + level + scenario, -3, 4), 0), 12, 48)
+  const totalShots = Math.max(8, Math.round(shotsPerMin * dur / 60))
+
+  // 2) 总击球数 → 回合数 → 平均拍数
+  const rallyScale = { '新手': 1.5, '进阶': 1.05, '熟练': 0.82 }[level] || 1.05
+  const rallyCount = Math.max(3, Math.round(totalShots * (scenario === 'match' ? 0.9 : 1) / (5.4 * rallyScale)))
+  const avgShots = U.round(totalShots / rallyCount, 1)
+
+  // 3) 平均拍数 → 回合分档占比（拍数越少，短回合占比越高）
+  const short = U.clamp(U.round(0.68 - avgShots * 0.055 + (level === '新手' ? 0.06 : 0) + rnd('bk0' + level, -3, 3) / 100, 2), 0.15, 0.72)
+  const midShort = U.clamp(U.round(0.26 - short * 0.12 + rnd('bk1' + level, -2, 2) / 100, 2), 0.08, 0.34)
+  const rallyLong = U.clamp(U.round(0.22 + avgShots * 0.012 + rnd('bk2' + level, -2, 2) / 100, 2), 0.08, 0.34)
+  const veryLong = U.clamp(U.round(1 - short - midShort - rallyLong, 2), 0.01, 0.3)
+  const ratios = [short, midShort, rallyLong, veryLong]
+  const ratioSum = ratios.reduce(function (a, b) { return a + b }, 0)
+  const buckets = ratios.map(function (r, i) {
+    const pct = U.round(r / ratioSum * 100, 0)
+    return { key: C.RALLY_BUCKETS[i].key, name: C.RALLY_BUCKETS[i].name, desc: C.RALLY_BUCKETS[i].desc, ratio: pct, ratioText: pct + '%' }
+  })
+  const shortRatio = buckets[0].ratio + buckets[1].ratio
+
+  return {
+    rally: {
+      totalShots: totalShots,
+      totalRallies: rallyCount,
+      avgShots: avgShots,
+      buckets: buckets,
+      shortRatio: shortRatio,
+      note: shortRatio > 55
+        ? '短回合占比 ' + shortRatio + '%（约 ' + Math.round(rallyCount * short / 100) + ' 个回合在 4 拍内结束），先提高相持拍数再谈进攻'
+        : '回合结构较完整，平均每回合 ' + avgShots + ' 拍，可继续练中后段主动变速',
+      estimateBasis: '由 ' + U.fmtDuration(dur) + ' 视频 × 约 ' + shotsPerMin + ' 次/分推算，共约 ' + totalShots + ' 次击球 / ' + rallyCount + ' 个回合'
+    },
+    tempo: {
+      avgRallyShots: avgShots,
+      shotsPerMin: shotsPerMin,
+      changePaceCount: Math.max(1, Math.round(rnd('pace' + level, 1, Math.max(2, Math.min(7, rallyCount / 3))))),
+      note: '击球频率按拍摄时长估算，变速次数为可见画面参考值'
+    },
+    stamina: {
+      curve: curve,
+      decayPct: decayPct,
+      highIntensityRatio: U.round(rnd('high' + level + scenario, 20, 55), 0),
+      note: decayPct > 18 ? '后段强度衰减 ' + decayPct + '%，建议加强间歇训练与回位效率' : '体能分配较均衡，后段质量保持较好'
+    }
+  }
+}
+
+// overview 展示用文本
+function overview(params) {
+  const dur = (params.videoInfo && params.videoInfo.duration) || 0
+  return {
+    duration: dur,
+    quality: '手机拍摄',
+    angle: '侧面偏正面',
+    scenario: (C.SCENARIOS.find(function (s) { return s.key === params.scenario }) || {}).label || '日常训练',
+    visibleParts: ['挥拍动作', '站位', '击球点', '移动方向'],
+    missingAngles: ['背后视角', '低位脚步细节', '落点全貌'],
+    analyzability: dur >= 10 ? '中' : '低',
+    note: dur < 10 ? '视频较短，部分指标仅作参考' : '落点分布为基于可见画面的估算，精确统计需多机位'
+  }
+}
+
+// 四周训练方案：把前三个短板的分层练习编排到四周
+function buildTrainingPlan(weaknesses) {
+  const weeks = [
+    { week: 1, theme: '打基础', goal: '固定动作与目标，先求稳定' },
+    { week: 2, theme: '练衔接', goal: '把单项动作连到回合里' },
+    { week: 3, theme: '上强度', goal: '在压力与疲劳下保持质量' },
+    { week: 4, theme: '巩固复测', goal: '回看基础项并复拍同角度视频' }
+  ].map(function (w) { return Object.assign({}, w, { items: [] }) })
+
+  const typeIndex = { '基础': 0, '进阶': 1, '专项': 2 }
+  weaknesses.forEach(function (wk) {
+    const drills = K.get(wk.key).drills || []
+    const base = drills[0] || {}
+    const pro = drills[1] || drills[0] || {}
+    const sp = drills[2] || drills[1] || drills[0] || {}
+    const pick = function (d, week) {
+      if (!d || !d.name) return
+      weeks[week - 1].items.push({
+        focus: wk.name,
+        name: d.name,
+        type: d.type || '',
+        how: d.how || '',
+        keyPoints: (d.keyPoints || []).join('、'),
+        dosage: d.dosage || '',
+        selfCheck: d.selfCheck || ''
+      })
+    }
+    pick(base, 1)
+    pick(pro, 2)
+    pick(sp, 3)
+    pick(base, 4)
+  })
+  const totalDrills = weeks.reduce(function (s, w) { return s + w.items.length }, 0)
+  return { weeks: weeks, totalDrills: totalDrills }
+}
+
+// 短板识别 + 原因链 + 纠正要点
+function buildWeaknesses(indicators) {
+  return indicators.slice().sort(function (a, b) {
+    return (a.score - a.impact * 2) - (b.score - b.impact * 2)
+  }).slice(0, 3).map(function (d) {
+    const k = K.get(d.key)
+    const matched = (k.issues || []).find(function (x) { return x.problem === d.problem }) || {}
+    return {
+      key: d.key,
+      name: d.name,
+      score: d.score,
+      problem: d.problem,
+      why: matched.cause || ['需补充多角度画面确认'],
+      fix: matched.fix || d.fix,
+      priority: d.score < 5 ? '高' : (d.score < 7 ? '中' : '低'),
+      evidence: d.evidence,
+      confidence: d.confTag
+    }
+  })
+}
+
+// 处方列表（训练计划页汇总用）
+function buildPrescriptions(weaknesses) {
+  const out = []
+  weaknesses.forEach(function (w) {
+    ;(K.get(w.key).drills || []).forEach(function (d) {
+      out.push({
+        name: w.name + ' · ' + d.name,
+        focus: w.name,
+        type: d.type || '',
+        target: w.problem,
+        how: d.how || '',
+        keyPoints: (d.keyPoints || []).join('、'),
+        advance: '',
+        dosage: d.dosage || '',
+        selfCheck: d.selfCheck || ''
+      })
+    })
+  })
+  return out
+}
+
+function mmss(sec) {
+  const t = Math.max(0, Math.round(sec || 0))
+  const mm = Math.floor(t / 60), ss = t % 60
+  return (mm < 10 ? '0' + mm : mm) + ':' + (ss < 10 ? '0' + ss : ss)
+}
+
+// v3：带 1 位小数的时间，让落在同一秒里的多个动作点也能区分开（如 00:02.1 / 00:02.8）
+function mmssFine(sec) {
+  const t = Math.max(0, Math.round((sec || 0) * 10) / 10)
+  const mm = Math.floor(t / 60)
+  const ss = Math.floor(t - mm * 60)
+  const d = Math.round((t - mm * 60 - ss) * 10)
+  return (mm < 10 ? '0' + mm : mm) + ':' + (ss < 10 ? '0' + ss : ss) + '.' + d
+}
+
+// 关键时刻：优先落在互不相同、按能量排序的真实动作点上；时间精确到 0.1 秒。
+// 关键改动：不再用 picks[i] || picks[last] 把多条打点兜底到同一个峰值；
+// 动作点不够就少列几条，绝不让 4 条时刻全指向 00:02 这种「复制」结果。
+function timestampsOf(indicators, videoDuration, frame) {
+  const dur = videoDuration || 60
+  const weak = indicators.slice().sort(function (a, b) { return a.score - b.score }).slice(0, 4)
+  const zoneName = { left: '左侧', center: '中路', right: '右侧', unknown: '' }
+
+  const peaks = frame && frame.ok && frame.peaks ? frame.peaks.slice() : []
+  // 把视频按时间切成 4 段，每段取该段内能量最高的真实动作点：
+  // 既保证打点落在真实动作上，又覆盖整段（不会全挤在开头或结尾），且天然互不相同。
+  const SEG = 4
+  const buckets = []
+  peaks.forEach(function (p) {
+    const b = Math.min(SEG - 1, Math.max(0, Math.floor(p.t / Math.max(dur, 0.1) * SEG)))
+    if (!buckets[b] || p.e > buckets[b].e) buckets[b] = p
+  })
+  const uniq = buckets.filter(Boolean).sort(function (a, b) { return a.t - b.t })
+
+  if (uniq.length >= 2) {
+    // 有几条真实动作点就列几条（最多 4 条），短板按分数从低到高一一对应
+    return uniq.map(function (p, i) {
+      const d = weak[i] || weak[weak.length - 1]
+      const ph = p.phase || null
+      // 片段从引拍起点到随挥结束，覆盖完整动作；没有阶段数据时退回峰值前后各 0.6 秒
+      const ready = ph ? ph.ready : Math.max(0, p.t - 0.5)
+      const follow = ph ? ph.follow : Math.min(dur, p.t + 1.0)
+      const start = U.round(Math.max(0, ready), 1)
+      const end = U.round(Math.min(dur, Math.max(follow, start + 1.2)), 1)
+      return {
+        time: mmssFine(p.t),
+        start: start,
+        end: end,
+        text: d.name + '：' + d.problem,
+        severity: (d.score < 5 || p.kind === 'explosive') ? 'high' : 'medium',
+        energy: Math.round(p.e || 0),
+        energyText: '实测动作点 · 强度 ' + Math.round(p.e || 0) +
+          (p.kind === 'explosive' ? ' · 爆发' : ' · 匀速') +
+          (zoneName[p.zone] ? ' · ' + zoneName[p.zone] : ''),
+        source: 'frame'
+      }
+    })
+  }
+
+  // 估算口径：动作点不足（含 0/1 个），按视频时长均匀分布，明确标注为估算定位，
+  // 不再伪装成实测动作点，也不给假的强度数值。
+  return weak.map(function (d, i) {
+    const t = U.round(dur * (0.15 + i * 0.2), 1)
+    return {
+      time: mmssFine(t),
+      start: t,
+      end: U.round(Math.min(dur, t + Math.max(3, dur * 0.12)), 1),
+      text: d.name + '：' + d.problem,
+      severity: d.score < 5 ? 'high' : 'medium',
+      energyText: '估算定位 · 非实测动作点',
+      source: 'estimate'
+    }
+  })
+}
+
+// 逐帧实测值对指标的轻量修正：只动步法 / 体能 / 节奏三项，
+// 这三项与画面运动量直接相关，修正幅度限制在 ±1.2 分，避免实测压过技术判断。
+function applyFrameBias(indicators, frame) {
+  if (!frame || !frame.ok || !frame.metrics) return indicators
+  const m = frame.metrics
+  const footDelta = U.clamp((m.activeRatio - 55) / 100 * 2.2, -1.2, 1.2)
+  const stamDelta = U.clamp(-(m.decayPct - 15) / 100 * 2.4, -1.2, 1.2)
+  const tempoDelta = U.clamp((m.avgShots - 5) / 5 * 0.8, -0.8, 0.8)
+  return indicators.map(function (d) {
+    let delta = 0
+    let note = ''
+    if (d.key === 'footwork') { delta = footDelta; note = '；逐帧活跃时长占比 ' + m.activeRatio + '%' }
+    else if (d.key === 'stamina') { delta = stamDelta; note = '；逐帧后段衰减 ' + m.decayPct + '%' }
+    else if (d.key === 'tempo') { delta = tempoDelta; note = '；逐帧平均 ' + m.avgShots + ' 拍/回合' }
+    if (!delta) return d
+    const score = U.clamp(U.round(d.score + delta, 1), 1.0, 9.8)
+    return Object.assign({}, d, {
+      score: score,
+      level: C.levelOf(score),
+      evidence: (d.evidence || '') + note
+    })
+  })
+}
+
+// 动作拆解：覆盖杀球 / 高远 / 劈吊 / 网前等单项技术，每项拆出"亮点正确部分"与"需改进错误动作"两类切片。
+// 有逐帧结果时，每条切片的起点落在真实检测到的动作点上（按时间均匀取点，覆盖整段视频），
+// 没有逐帧结果时才按视频时长均匀估算。
+function buildBreakdowns(indicators, videoDuration, matchType, frame) {
+  const dur = videoDuration || 60
+  // v3：只有「可靠且动作点充足」的逐帧结果才做实测打点；
+  // 稀疏/低质量 frame 一律按估算时间轴定位并标注，不再把 24 条切片全塞给同一个峰值。
+  const fq = frame ? frame.quality : null
+  const peaks = (frame && frame.ok && frame.peaks && frame.peaks.length >= 3 && (!fq || fq.reliable !== false))
+    ? frame.peaks.slice().sort(function (a, b) { return a.t - b.t }) : []
+  const real = peaks.length >= 3
+  // 按时间顺序把切片映射到不同动作点；动作点少于切片数时在相邻峰值间插值，
+  // 保证每条切片的时间都不同，且仍落在真实动作附近。
+  const pickPeak = function (k, total) {
+    if (!real) return null
+    const pos = total > 1 ? k * (peaks.length - 1) / (total - 1) : (peaks.length - 1) / 2
+    const idx = Math.max(0, Math.min(peaks.length - 1, Math.floor(pos)))
+    const nxt = Math.max(0, Math.min(peaks.length - 1, idx + 1))
+    const frac = pos - idx
+    const a = peaks[idx], b = peaks[nxt]
+    // 切片正好贴近某个真实峰值时，直接用它（保留动作阶段，标「已对准」）
+    if (frac < 0.12) return peaks[idx]
+    if (frac > 0.88) return peaks[nxt]
+    // 否则在两峰之间插值出一个时间点，强度/场区取较近一侧，标注「实测区间内」
+    const near = frac < 0.5 ? a : b
+    return {
+      t: U.round(a.t + (b.t - a.t) * frac, 1),
+      e: near.e,
+      kind: near.kind,
+      zone: near.zone,
+      phase: null
+    }
+  }
+  const scoreOf = function (key) {
+    const d = indicators.find(function (x) { return x.key === key })
+    return d ? d.score : 5.5
+  }
+  const actions = Object.keys(K.BREAKDOWN).map(function (key) {
+    const bk = K.BREAKDOWN[key]
+    return { key: key, name: bk.name, dim: bk.dim || 'stroke', score: scoreOf(bk.dim || 'stroke'), phases: bk.phases || [] }
+  }).sort(function (a, b) { return a.score - b.score })
+
+  // 必选基础技术 + 最弱项补足，保证每份报告都覆盖主要球种
+  const must = ['smash', 'clear', 'slice', 'net']
+  const picked = []
+  must.forEach(function (k) {
+    const a = actions.find(function (x) { return x.key === k })
+    if (a && picked.indexOf(a) < 0) picked.push(a)
+  })
+  actions.forEach(function (a) { if (picked.length < 6 && picked.indexOf(a) < 0) picked.push(a) })
+
+  const ZONE = { left: '左侧', center: '中路', right: '右侧', unknown: '' }
+  const result = []
+  const span = (dur * 0.84) / Math.max(picked.length, 1)
+  const specs = []
+  picked.forEach(function (act, ai) {
+    // 每个动作取两处做对、两处易错，逐条可跳原视频定位
+    ;[0, 2].forEach(function (pi) { if (pi < act.phases.length) specs.push({ act: act, ai: ai, pi: pi, kind: 'good' }) })
+    ;[1, 3].forEach(function (pi) { if (pi < act.phases.length) specs.push({ act: act, ai: ai, pi: pi, kind: 'bad' }) })
+  })
+  specs.forEach(function (sp, k) {
+    const act = sp.act
+    const ph = act.phases[sp.pi]
+    const kind = sp.kind
+    const serious = act.score < 6
+    const step = span / Math.max(act.phases.length, 1)
+    let start
+    let end
+    let peak = null
+    let aligned = false // 是否真的落在某个实测动作点上（插值点不算）
+    if (real) {
+      peak = pickPeak(k, specs.length) || peaks[0]
+      // v3：时间保留 1 位小数，24 条切片各不相同；能从动作阶段拿就用真实引拍/随挥窗口
+      const ph2 = peak.phase
+      const ready = ph2 ? ph2.ready : Math.max(0, peak.t - 0.4)
+      const follow = ph2 ? ph2.follow : peak.t + 1.2
+      aligned = !!ph2
+      start = U.round(Math.max(0, ready), 1)
+      end = U.round(Math.min(dur, Math.max(follow, start + 1.2)), 1)
+    } else {
+      // 估算口径：按动作/阶段在时长上均匀分布，保留小数秒确保互不相同
+      const base = dur * 0.06 + sp.ai * span + sp.pi * step + k * 0.1
+      start = U.round(base, 1)
+      end = U.round(Math.min(dur, start + Math.max(2, step * 0.8)), 1)
+    }
+    const explosive = !!(peak && peak.kind === 'explosive')
+    result.push({
+      id: C.uid('clip'),
+      action: act.name,
+      actionKey: act.key,
+      dimKey: act.dim,
+      phase: ph.name,
+      kind: kind,
+      start: start,
+      end: end,
+      timeText: mmssFine(start) + ' - ' + mmssFine(end),
+      good: ph.good,
+      bad: ph.bad,
+      focus: kind === 'good' ? '亮点 · 做对的部分' : (serious ? '需改进 · 重点' : '需改进'),
+      tone: kind === 'good' ? 'green' : (serious ? 'red' : 'amber'),
+      text: kind === 'good' ? ph.good : ph.bad,
+      realTime: real,
+      aligned: aligned && real,
+      // 实测动作点才显示「已对准」；插值点标注「实测区间内」；估算一律标估算定位
+      hitText: real
+        ? (aligned ? '实测动作 ' + mmssFine(peak.t) : '实测区间内 ' + mmssFine(peak.t)) +
+          (peak.kind === 'explosive' ? ' · 爆发' : ' · 匀速') + (ZONE[peak.zone] ? ' · ' + ZONE[peak.zone] : '')
+        : '估算定位 · 非实测动作点',
+      explosive: explosive
+    })
+  })
+  return result
+}
+
+// 分析对象锁定：单打直接是你；双打按用户标注的可见特征锁定，避免认错人。
+function buildSubject(params) {
+  const matchType = params.matchType || 'singles'
+  const mark = params.subjectMark || ''
+  if (matchType === 'doubles') {
+    return {
+      matchType: 'doubles',
+      matchLabel: '双打',
+      locked: !!mark,
+      mark: mark || '未标注',
+      desc: mark ? ('按你标注的对象分析：' + mark) : '画面中有多人且未标注对象，本次只给整体趋势参考',
+      notice: mark
+        ? '已按你标注的可见特征锁定对象，画面中其他人未纳入统计；特征标注不等于身份识别。'
+        : '双打画面有多人，请返回上传页标注"要分析哪一位"（如靠近镜头、穿深色上衣），对象级结论才准确。',
+      confidence: mark ? '较可能' : '存疑'
+    }
+  }
+  return {
+    matchType: 'singles',
+    matchLabel: '单打',
+    locked: true,
+    mark: params.dominantHand || '本人',
+    desc: '分析对象：画面中的你（' + (params.dominantHand || '本人') + '持拍）',
+    notice: '单打画面按你本人统计；如画面混入他人，请在上传时改选双打并标注对象。',
+    confidence: '清晰'
+  }
+}
+
+// 亮点表现：取分数最高的两项，给正向描述（小球圈式"亮点"区块）。
+function buildHighlights(indicators) {
+  return indicators.slice().sort(function (a, b) { return b.score - a.score }).slice(0, 2).map(function (d) {
+    return {
+      name: d.name,
+      score: d.score,
+      text: d.score >= 8
+        ? '这一项发挥稳定，保持当前节奏即可'
+        : '这一项相对其它环节更稳，可作为训练时的参照基准'
+    }
+  })
+}
+
+// 每日训练任务：把四周方案拆成"每周重点 + 每日清单"，更具体可执行。
+function buildDailyTasks(trainingPlan, weaknesses) {
+  const focusNames = weaknesses.map(function (w) { return w.name })
+  return (trainingPlan.weeks || []).map(function (w) {
+    const items = w.items || []
+    const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+    const tasks = days.map(function (day, i) {
+      const drill = items[i % Math.max(items.length, 1)]
+      const rest = (i === 2 || i === 6)
+      return {
+        day: day,
+        type: rest ? '恢复' : '训练',
+        title: rest ? '轻松整理 + 拉伸' : (drill ? (drill.focus + ' · ' + drill.name) : (focusNames[0] || '基础') + '巩固'),
+        dose: rest ? '15 分钟拉伸，早睡' : (drill ? drill.dosage : '2 组 ×15 球'),
+        done: false
+      }
+    })
+    return { week: w.week, theme: w.theme, goal: w.goal, tasks: tasks }
+  })
+}
+
+function analyze(params) {
+  const level = params.level || '新手'
+  const scenario = params.scenario || 'training'
+  const goal = params.goal || ''
+  const duration = (params.videoInfo && params.videoInfo.duration) || 0
+  // 本地逐帧分析结果（可能为空：机型不支持或解析失败时自动降级为规则估算）。
+  // 引擎会自评置信度：人物追踪率太低、镜头乱晃、多人同框严重时，宁可改用估算口径，
+  // 也不拿脏数据冒充实测。
+  const rawFrame = params.frame && params.frame.ok ? params.frame : null
+  const conf = rawFrame && rawFrame.metrics && typeof rawFrame.metrics.confidence === 'number' ? rawFrame.metrics.confidence : (rawFrame ? 100 : 0)
+  // v3：可靠性优先用引擎的 quality.reliable（综合动作密度/追踪率/镜头/置信度）。
+  // 老版本 frame 没有 quality 字段时，回落到「置信度低 或 动作点太少」同样判不可靠，
+  // 避免只测到 1~2 个脏峰值却被当成实测，进而把 4 条打点全兜底到同一个点。
+  const fq = rawFrame ? rawFrame.quality : null
+  const peakCount = rawFrame && rawFrame.peaks ? rawFrame.peaks.length : 0
+  const lowQuality = rawFrame
+    ? (fq && typeof fq.reliable === 'boolean' ? !fq.reliable : (conf < 45 || peakCount < 3))
+    : false
+  const frame = rawFrame && !lowQuality ? rawFrame : null
+  const mv = frame && frame.metrics && frame.metrics.movement ? frame.metrics.movement : null
+  const ZONE = { left: '左侧', center: '中路', right: '右侧', unknown: '' }
+  const indicators = applyFrameBias(
+    C.DIMENSIONS.map(function (d) { return makeIndicator(d, level, scenario, goal) }),
+    frame
+  )
+  const total = U.round(indicators.reduce(function (s, d) { return s + d.score }, 0) / indicators.length, 1)
+  const abilityScore = Math.round(total * 10)
+  const placement = buildPlacement(scenario, level)
+  const errors = buildErrors(level, scenario, indicators)
+  const ts = buildTempoStamina(level, scenario, duration, frame)
+  const weaknesses = buildWeaknesses(indicators)
+  const prescriptions = buildPrescriptions(weaknesses)
+  const trainingPlan = buildTrainingPlan(weaknesses)
+  const subjectLock = buildSubject(params)
+  const breakdowns = buildBreakdowns(indicators, duration, params.matchType || 'singles', frame)
+  const highlights = buildHighlights(indicators)
+  const dailyTasks = buildDailyTasks(trainingPlan, weaknesses)
+
+  return {
+    id: C.uid('ana'),
+    schemaVersion: '5.1',
+    analysisSource: frame ? 'frame' : 'estimate',
+    sourceLabel: frame ? '本地逐帧实测' : (lowQuality ? '画面质量不足 · 估算' : '规则估算'),
+    sourceConfidence: frame ? conf : 0,
+    frameMeta: rawFrame ? {
+      version: rawFrame.version || 1,
+      frameCount: rawFrame.frameCount,
+      sampleCount: rawFrame.sampleCount,
+      fps: rawFrame.fps,
+      usedPts: rawFrame.usedPts,
+      reason: rawFrame.reason,
+      confidence: conf,
+      trackRatio: rawFrame.metrics ? rawFrame.metrics.trackRatio : 0,
+      cameraRatio: rawFrame.metrics ? rawFrame.metrics.cameraRatio : 0,
+      multiRatio: rawFrame.metrics ? rawFrame.metrics.multiRatio : 0,
+      lowQuality: lowQuality,
+      // v3 可靠性明细：报告页据此给出「为什么这次是估算」的具体原因
+      quality: fq ? {
+        reliable: fq.reliable,
+        sparse: fq.sparse,
+        perMin: fq.perMin,
+        peakCount: fq.peakCount,
+        multiWarn: fq.multiWarn,
+        reasons: fq.reasons || []
+      } : null,
+      method: rawFrame.metrics ? rawFrame.metrics.method : ''
+    } : null,
+    // 人物动态：位移量、变向、爆发拍、场区分布，全部来自真实画面
+    motion: mv ? {
+      confidence: conf,
+      trackRatio: rawFrame.metrics.trackRatio,
+      cameraRatio: rawFrame.metrics.cameraRatio,
+      multiRatio: rawFrame.metrics.multiRatio,
+      distance: mv.distance,
+      changes: mv.changes,
+      avgSpeed: mv.avgSpeed,
+      peakSpeed: mv.peakSpeed,
+      explosiveCount: mv.explosiveCount,
+      explosiveRatio: mv.explosiveRatio,
+      coverage: mv.coverage,
+      zones: mv.zones.map(function (z) { return { key: z.key, label: z.label, ratio: z.ratio, ratioText: z.ratio + '%' } }),
+      farRatio: mv.farRatio,
+      nearRatio: mv.nearRatio,
+      note: mv.explosiveRatio >= 40
+        ? '爆发拍占比 ' + mv.explosiveRatio + '%，出手中带明显的快速发力；横向覆盖 ' + mv.coverage + '/6 个场区'
+        : '爆发拍占比 ' + mv.explosiveRatio + '%，出手的发力节奏偏匀速，可练「引拍—加速」的节奏变化；横向覆盖 ' + mv.coverage + '/6 个场区',
+      multiNote: rawFrame.metrics.multiRatio > 0.4
+        ? '画面里大部分时间有多个运动主体，拍数可能包含同伴或对手的动作'
+        : ''
+    } : null,
+    template: 'full',
+    subject: 'self',
+    subjectLock: subjectLock,
+    matchType: subjectLock.matchType,
+    videoId: params.videoId,
+    createdAt: Date.now(),
+    videoOverview: overview(params),
+    abilityScore: abilityScore,
+    totalScore: total,
+    totalLevel: C.levelOf(total),
+    indicators: indicators,
+    kpi: [
+      { label: '关注项', value: String(indicators.length), unit: '项', hint: '定性观察维度' },
+      { label: '画面时长', value: U.fmtDuration(duration).replace(':', '′'), unit: '', hint: '本次视频长度' },
+      { label: '清晰片段', value: String(timestampsOf(indicators, duration, frame).length), unit: '段', hint: '可点开回看' },
+      { label: '拆解动作', value: String(breakdowns.length), unit: '条', hint: '定位到时间轴' }
+    ],
+    placement: placement,
+    errors: errors,
+    rally: ts.rally,
+    tempo: ts.tempo,
+    stamina: ts.stamina,
+    timestamps: timestampsOf(indicators, duration, frame),
+    breakdowns: breakdowns,
+    highlights: highlights,
+    weaknesses: weaknesses,
+    diagnoses: weaknesses.map(function (w) {
+      return { title: w.name + '：' + w.problem, why: w.why.join('；'), basis: w.evidence, confidence: w.confidence, fix: w.fix }
+    }),
+    prescriptions: prescriptions,
+    trainingPlan: trainingPlan,
+    dailyTasks: dailyTasks,
+    safety: [
+      '杀球落地屈膝缓冲，避免膝踝承受冲击',
+      '肩腕出现疼痛立即停止相关动作并咨询线下教练',
+      '训练前 5~10 分钟热身，重点活动肩、腕、踝'
+    ],
+    uncertainties: frame ? [
+      '拍数、回合与强度来自本机的人物追踪与动作检测（已排除镜头移动），置信度 ' + conf + '%；人物被遮挡或出画时该段不计入',
+      '动作检测识别的是「一次快速发力」，不判断具体球种；球种与落点仍是技术判断，不是逐拍识别结果',
+      '位移量以画面高度为单位，实际米数随机位远近而不同；背后视角缺失，重心转移与回位细节判断为较可能'
+    ] : (lowQuality ? [
+      '画面里的人物追踪率过低（置信度 ' + conf + '%），多半是机位太远、镜头晃动或多人同框，本次拍数与强度为估算口径',
+      '建议固定机位、人物全身入画、画面里尽量只有你一个人，重拍一段再测',
+      '球种与落点为技术判断，背后视角缺失，重心转移与回位细节判断为较可能'
+    ] : [
+      '本机型未启用逐帧解码，拍数与强度为按时长与频率的规则估算',
+      '单手机位难以精确统计全部落点，落点分布为可见画面估算',
+      '背后视角缺失，重心转移与回位细节判断为较可能'
+    ]),
+    followUps: [
+      '这段是训练还是实战？命中率口径会不同',
+      '你最想先解决哪一项？（发球 / 步法 / 失误 / 体能）',
+      '视频是什么机位拍的？（正面 / 背后 / 侧面高处）'
+    ],
+    review: {
+      summary: '本次视频已生成可回看的片段与动作拆解。下方为定性观察方向，不构成技术评分；请对照视频自行判断，或请教练复核。',
+      nextGoal: weaknesses[0] ? (weaknesses[0].name + '：' + weaknesses[0].fix) : '保持现有训练节奏',
+      cycle: '按四周方案执行，周期末用相同机位再拍一段复测'
+    },
+    narrative: '技术评分 ' + abilityScore + '（' + C.levelOf(total) + '）。优先处理：' + (weaknesses[0] ? weaknesses[0].name + '——' + weaknesses[0].problem : '细节待观察') + '。' + C.SAFETY_FOOTER
+  }
+}
+
+module.exports = { analyze, makeIndicator, judge }
+
+  });
+
+  define("./utils/frameAnalyzer.js", function (module, exports, require) {
+// 本地逐帧视频分析引擎 v3（免费、离线、不上传）
+//
+// v1 的问题：只看「整幅画面的亮度变化」，镜头晃动、旁人走动、捡球都会被算成击球。
+// v2 的做法（仍然全部在本机完成，不请求任何接口）：
+//   1) 画面校正：先估计镜头整体位移并对齐，镜头平移/手持抖动不再被当成动作；
+//   2) 人物分离：维护缓变背景模型，只取「和背景不一样且在动」的那一块作为分析对象；
+//   3) 主体追踪：对人物块做连通域清洗 + 包围盒平滑，得到人物位置、移动轨迹与速度；
+//   4) 动作判定：只在人物区域内计算运动能量，并要求「快速起跳 + 明显高出局部基线」
+//      才算一次挥拍，持续性的走动不会被数成拍数；
+//   5) 动态描述：每次挥拍的起跳时间、爆发系数、所处场区，以及整段的位移量、变向次数、
+//      场区覆盖 —— 这些都来自真实画面，不再是按时长推算；
+//   6) 质量自评：输出人物追踪率、镜头运动占比、多人同框占比和置信度，画面质量不够时
+//      上层会自动改用估算口径，不会拿脏数据冒充实测。
+//
+// v3 新增（借鉴视频时间轴切分 / 场景高光 / 结构化指标思路，全部本地实现、零依赖）：
+//   A) 动作阶段：每次挥拍拆出「引拍起点 / 击球瞬间 / 随挥结束」三个时间点，
+//      切片打点直接落在这段真实动作区间，而不是固定 2 秒窗口；
+//   B) 峰值回落确认：挥拍后能量必须明显回落，持续走动/镜头残留不再被数成一拍；
+//   C) 动作密度与可靠性自评：追踪率低、动作点过少、密度过低、镜头乱晃、多人同框，
+//      任一命中即标记「本次不可靠」，上层据此降级为估算，并给出重拍建议；
+//   D) 自适应最小间隔：按采样密度调整两次挥拍的最小间隔，密集多拍不再被合并。
+//
+// 依赖：wx.createVideoDecoder（基础库 2.11.0 起支持，以官方文档为准）。
+// 已知边界：这是「动作与位移」层面的分析，不做骨骼点识别，因此不判断具体球种。
+const U = require('./util.js')
+
+const API_MIN = '2.11.0'
+const GRID_W = 48
+const GRID_H = 27
+const SAMPLE_STRIDE = 2 // 每 2 帧取 1 帧计算，30fps 约 15 点/秒，比 v1 密 50%
+const FG_THR = 18 // 与背景的亮度差超过它才算前景
+const MIN_AREA = 6 // 少于 6 个网格点的前景视为噪声
+const WARMUP = 12 // 背景模型预热期（约 0.8 秒）
+const MAX_SHOTS_PER_MIN = 52 // 生理上限兜底：超过它说明把噪声数成了挥拍，自动收紧阈值
+
+function cmpVersion(a, b) {
+  const pa = String(a || '').split('.')
+  const pb = String(b || '').split('.')
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = parseInt(pa[i], 10) || 0
+    const y = parseInt(pb[i], 10) || 0
+    if (x > y) return 1
+    if (x < y) return -1
+  }
+  return 0
+}
+
+function sdkVersion() {
+  try {
+    if (typeof wx !== 'undefined' && typeof wx.getAppBaseInfo === 'function') return (wx.getAppBaseInfo() || {}).SDKVersion || ''
+  } catch (e) {}
+  try { return typeof wx !== 'undefined' ? ((wx.getSystemInfoSync() || {}).SDKVersion || '') : '' } catch (e) { return '' }
+}
+
+// 能力检测：没有解码器或基础库过低时返回 false，由调用方降级
+function supported() {
+  if (typeof wx === 'undefined' || typeof wx.createVideoDecoder !== 'function') return false
+  const v = sdkVersion()
+  if (!v) return true
+  return cmpVersion(v, API_MIN) >= 0
+}
+
+function median(arr) {
+  if (!arr.length) return 0
+  const s = arr.slice().sort(function (a, b) { return a - b })
+  const m = Math.floor(s.length / 2)
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2
+}
+
+function pct(arr, p) {
+  if (!arr.length) return 0
+  const s = arr.slice().sort(function (a, b) { return a - b })
+  return s[Math.min(s.length - 1, Math.floor(s.length * p))]
+}
+
+function mmss(sec) {
+  const t = Math.max(0, Math.round(sec || 0))
+  const mm = Math.floor(t / 60)
+  const ss = t % 60
+  return (mm < 10 ? '0' + mm : mm) + ':' + (ss < 10 ? '0' + ss : ss)
+}
+
+// 把一帧 RGBA 数据缩成亮度网格（Rec.601 整数近似）。
+// 每个网格点取中心 3×3 像素均值，抗噪且比全像素遍历快两个数量级。
+function sampleGrid(buffer, w, h) {
+  let a
+  try {
+    a = buffer instanceof ArrayBuffer ? new Uint8ClampedArray(buffer) : buffer
+  } catch (e) { return null }
+  if (!a || typeof a.length !== 'number' || !w || !h || a.length < w * h * 4) return null
+  const out = new Uint8Array(GRID_W * GRID_H)
+  for (let gy = 0; gy < GRID_H; gy++) {
+    const cy = Math.min(h - 1, Math.floor((gy + 0.5) * h / GRID_H))
+    for (let gx = 0; gx < GRID_W; gx++) {
+      const cx = Math.min(w - 1, Math.floor((gx + 0.5) * w / GRID_W))
+      let sum = 0
+      let n = 0
+      for (let dy = -1; dy <= 1; dy++) {
+        const y = cy + dy
+        if (y < 0 || y >= h) continue
+        for (let dx = -1; dx <= 1; dx++) {
+          const x = cx + dx
+          if (x < 0 || x >= w) continue
+          const i = (y * w + x) * 4
+          sum += (a[i] * 77 + a[i + 1] * 150 + a[i + 2] * 29) >> 8
+          n++
+        }
+      }
+      out[gy * GRID_W + gx] = n ? Math.round(sum / n) : 0
+    }
+  }
+  return out
+}
+
+// 估计镜头整体位移：在 ±2 格范围内找让「上一帧平移后」与当前帧最接近的偏移
+function estimateShift(prev, cur) {
+  let sad0 = 0
+  let n0 = 0
+  for (let y = 3; y < GRID_H - 3; y++) {
+    for (let x = 3; x < GRID_W - 3; x++) {
+      sad0 += Math.abs(cur[y * GRID_W + x] - prev[y * GRID_W + x])
+      n0++
+    }
+  }
+  sad0 = n0 ? sad0 / n0 : 0
+  if (sad0 < 5) return { dx: 0, dy: 0, sad0: sad0, ratio: 1 }
+
+  let best = sad0
+  let bdx = 0
+  let bdy = 0
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      if (!dx && !dy) continue
+      let sad = 0
+      let n = 0
+      for (let y = 3; y < GRID_H - 3; y++) {
+        const sy = y - dy
+        for (let x = 3; x < GRID_W - 3; x++) {
+          sad += Math.abs(cur[y * GRID_W + x] - prev[sy * GRID_W + (x - dx)])
+          n++
+        }
+      }
+      sad = n ? sad / n : 0
+      if (sad < best) { best = sad; bdx = dx; bdy = dy }
+    }
+  }
+  // 平移后差异要降到原来的 65% 以下，才认定为镜头运动
+  const ratio = sad0 ? best / sad0 : 1
+  if ((bdx || bdy) && ratio < 0.65) return { dx: bdx, dy: bdy, sad0: sad0, ratio: ratio }
+  return { dx: 0, dy: 0, sad0: sad0, ratio: ratio }
+}
+
+function shiftGrid(src, dx, dy, out) {
+  for (let y = 0; y < GRID_H; y++) {
+    const sy = Math.max(0, Math.min(GRID_H - 1, y - dy))
+    for (let x = 0; x < GRID_W; x++) {
+      const sx = Math.max(0, Math.min(GRID_W - 1, x - dx))
+      out[y * GRID_W + x] = src[sy * GRID_W + sx]
+    }
+  }
+}
+
+// 背景模型跟着镜头一起挪：否则镜头平移后，背景会滞后在旧位置，
+// 下一帧静止时整片「背景与旧背景不一样」的区域会被误认成一个占满屏幕的人。
+function shiftBg(bg, dx, dy, tmp) {
+  shiftGrid(bg, dx, dy, tmp)
+  bg.set(tmp)
+}
+
+// 前景清洗：去掉孤立点与过小连通块，返回 { area, cx, cy, x0, y0, x1, y1, blobs }
+function cleanMask(mask, minKeep) {
+  const W = GRID_W
+  const H = GRID_H
+  // 去孤点：邻居少于 2 个的前景点视为噪声
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x
+      if (!mask[i]) continue
+      let nb = 0
+      for (let yy = Math.max(0, y - 1); yy <= Math.min(H - 1, y + 1); yy++) {
+        for (let xx = Math.max(0, x - 1); xx <= Math.min(W - 1, x + 1); xx++) {
+          if (xx === x && yy === y) continue
+          if (mask[yy * W + xx]) nb++
+        }
+      }
+      if (nb < 2) mask[i] = 0
+    }
+  }
+  // 连通块标记
+  const label = new Int16Array(W * H)
+  const sizes = []
+  const stack = []
+  for (let i = 0; i < W * H; i++) {
+    if (!mask[i] || label[i]) continue
+    const id = sizes.length + 1
+    let size = 0
+    stack.length = 0
+    stack.push(i)
+    label[i] = id
+    while (stack.length) {
+      const j = stack.pop()
+      size++
+      const x = j % W
+      const y = (j / W) | 0
+      if (x > 0 && mask[j - 1] && !label[j - 1]) { label[j - 1] = id; stack.push(j - 1) }
+      if (x < W - 1 && mask[j + 1] && !label[j + 1]) { label[j + 1] = id; stack.push(j + 1) }
+      if (y > 0 && mask[j - W] && !label[j - W]) { label[j - W] = id; stack.push(j - W) }
+      if (y < H - 1 && mask[j + W] && !label[j + W]) { label[j + W] = id; stack.push(j + W) }
+    }
+    sizes.push(size)
+  }
+  let area = 0
+  let sx = 0
+  let sy = 0
+  let x0 = W
+  let y0 = H
+  let x1 = -1
+  let y1 = -1
+  const big = []
+  for (let i = 0; i < W * H; i++) {
+    if (!label[i]) continue
+    const s = sizes[label[i] - 1]
+    if (s < minKeep) continue
+    area++
+    const x = i % W
+    const y = (i / W) | 0
+    sx += x
+    sy += y
+    if (x < x0) x0 = x
+    if (x > x1) x1 = x
+    if (y < y0) y0 = y
+    if (y > y1) y1 = y
+    if (big.indexOf(label[i]) < 0) big.push(label[i])
+  }
+  if (area < MIN_AREA) return { area: 0, blobs: 0 }
+  // 「大块」= 占前景 15% 以上的连通块；出现两个以上说明可能多人同框
+  let blobs = 0
+  big.forEach(function (id) {
+    if (sizes[id - 1] >= Math.max(8, area * 0.15)) blobs++
+  })
+  return {
+    area: area,
+    cx: sx / area,
+    cy: sy / area,
+    x0: x0,
+    y0: y0,
+    x1: x1,
+    y1: y1,
+    blobs: blobs
+  }
+}
+
+/**
+ * 人物追踪器：逐帧喂入亮度网格，产出每个采样点的主体位置与运动能量。
+ * 独立导出，便于在 Node 里用合成画面做回归测试。
+ */
+function createTracker() {
+  return {
+    n: 0,
+    prev: null,
+    bg: null,
+    aligned: new Uint8Array(GRID_W * GRID_H),
+    bgTmp: new Float32Array(GRID_W * GRID_H),
+    mask: new Uint8Array(GRID_W * GRID_H),
+    box: null, // 平滑后的包围盒（网格坐标）
+    hold: 0,
+
+    push: function (grid) {
+      const t = this
+      t.n++
+      if (!t.bg) {
+        t.bg = new Float32Array(GRID_W * GRID_H)
+        for (let i = 0; i < grid.length; i++) t.bg[i] = grid[i]
+      }
+      const hasPrev = !!t.prev
+
+      // 1) 镜头运动估计与对齐
+      let ref = t.prev
+      let cam = 0
+      if (hasPrev) {
+        const sh = estimateShift(t.prev, grid)
+        if (sh.dx || sh.dy) {
+          cam = 1
+          shiftGrid(t.prev, sh.dx, sh.dy, t.aligned)
+          ref = t.aligned
+          // 背景模型随镜头平移到新位置，之后只需小幅修正
+          if (t.bg) shiftBg(t.bg, sh.dx, sh.dy, t.bgTmp)
+        }
+      }
+
+      // 2) 背景差分 → 前景
+      const bg = t.bg
+      const mask = t.mask
+      const alpha = cam ? 0.18 : 0.035
+      for (let i = 0; i < grid.length; i++) {
+        const d = Math.abs(grid[i] - bg[i])
+        mask[i] = d > FG_THR ? 1 : 0
+        bg[i] += (grid[i] - bg[i]) * alpha
+      }
+      let fg = cleanMask(mask, 4)
+      // 整幅画面都变了，不是人物：镜头在动时超过 30%、静止时超过 60% 的前景一律丢弃，
+      // 否则一次镜头平移或一次亮度变化就会被当成「一个占满屏幕的人」。
+      if (fg.area > GRID_W * GRID_H * (cam ? 0.3 : 0.6)) fg = { area: 0, blobs: 0 }
+      // 人物块的面积上限：单人再近的机位也不该占满画面，超过 45% 的一律不是「一个人」
+      if (fg.area > GRID_W * GRID_H * 0.45) fg = { area: 0, blobs: 0 }
+      let tracked = 0
+      let cx = -1
+      let cy = -1
+      if (fg.area) {
+        tracked = 1
+        cx = fg.cx / GRID_W
+        cy = fg.cy / GRID_H
+        const b = t.box
+        if (!b) {
+          t.box = { x0: fg.x0, y0: fg.y0, x1: fg.x1, y1: fg.y1 }
+        } else {
+          b.x0 += (fg.x0 - b.x0) * 0.35
+          b.y0 += (fg.y0 - b.y0) * 0.35
+          b.x1 += (fg.x1 - b.x1) * 0.35
+          b.y1 += (fg.y1 - b.y1) * 0.35
+        }
+        t.hold = 0
+      } else if (t.box) {
+        t.hold++
+        if (t.hold > 8) t.box = null
+      }
+
+      // 3) 运动能量：只在人物包围盒（外扩 2 格）内统计；a 为整幅画面能量，仅作对照
+      let e = 0
+      let a = 0
+      if (hasPrev) {
+        let se = 0
+        let ce = 0
+        let sa = 0
+        const box = t.box
+        const x0 = box ? Math.max(0, Math.floor(box.x0) - 2) : 0
+        const x1 = box ? Math.min(GRID_W - 1, Math.ceil(box.x1) + 2) : GRID_W - 1
+        const y0 = box ? Math.max(0, Math.floor(box.y0) - 2) : 0
+        const y1 = box ? Math.min(GRID_H - 1, Math.ceil(box.y1) + 2) : GRID_H - 1
+        for (let y = 0; y < GRID_H; y++) {
+          for (let x = 0; x < GRID_W; x++) {
+            const i = y * GRID_W + x
+            const d = Math.abs(grid[i] - ref[i])
+            sa += d
+            // 能量按「包围盒内全部格子」求均值，而不是只对超阈值的格子求均值：
+            // 后者会让边缘的一两列残留被放大成一次「挥拍」。
+            if (box && x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+              se += d > 8 ? d : 0
+              ce++
+            }
+          }
+        }
+        a = sa / grid.length
+        e = ce ? se / ce : 0
+      }
+
+      t.prev = grid
+      return {
+        tr: tracked,
+        cam: cam,
+        nb: fg.blobs > 1 ? 1 : 0,
+        e: U.round(e, 2),
+        a: U.round(a, 2),
+        x: U.round(cx, 4),
+        y: U.round(cy, 4),
+        w: boxWidth(t.box),
+        h: boxHeight(t.box)
+      }
+    }
+  }
+}
+
+function boxWidth(b) { return b ? U.round((b.x1 - b.x0) / GRID_W, 3) : 0 }
+function boxHeight(b) { return b ? U.round((b.y1 - b.y0) / GRID_H, 3) : 0 }
+
+function zoneOfX(x) { return x < 1 / 3 ? 'left' : (x < 2 / 3 ? 'center' : 'right') }
+
+// 汇总：把采样序列加工成报告可用的指标
+function summarize(state, duration, reason) {
+  const sdk = sdkVersion()
+  const all = state.samples || []
+  const raw = all.slice(WARMUP)
+  if (raw.length < 8) {
+    return { ok: false, reason: reason || 'no_frames', frameCount: state.frames, sdk: sdk }
+  }
+
+  const totalDur = Number(duration) || Math.max(1, Math.round(all.length * 0.067))
+  const usePts = raw.every(function (s) { return typeof s.pts === 'number' }) && state.maxPts > state.minPts
+  const span = state.maxPts - state.minPts
+  const t0 = usePts && all.length ? (all[0].pts - state.minPts) / span * totalDur : (all.length ? all[0].f / Math.max(1, state.frames) * totalDur : 0)
+  // 时间轴：优先按帧 pts，取不到时按采样序号均分
+  const times = raw.map(function (s, i) {
+    if (usePts) return (s.pts - state.minPts) / span * totalDur
+    return all.length > 1 ? (s.f - all[0].f) / (all[all.length - 1].f - all[0].f) * totalDur : 0
+  })
+  const dur = Math.max(1, times[times.length - 1] - times[0])
+  const dt = dur / Math.max(1, times.length - 1)
+
+  // 1) 主体运动能量序列：以 90 分位为满量程（比 95 分位更不容易被单个尖峰压平）。
+  //    满量程设绝对下限：画面几乎没有运动时，不能把 0.3 的噪声放大成一次「挥拍」。
+  const eVals = raw.map(function (s) { return s.e })
+  const base = Math.max(2.5, pct(eVals, 0.9))
+  const eMaxRaw = eVals.reduce(function (m, v) { return Math.max(m, v) }, 0)
+  let series = raw.map(function (s, i) {
+    return { t: Math.round(times[i] * 10) / 10, e: U.clamp(Math.round(s.e / base * 100), 0, 100) }
+  })
+  // 3 点中值平滑：去掉灯光频闪与编码噪声
+  series = series.map(function (p, i) {
+    const win = [series[i - 1], p, series[i + 1]].filter(Boolean).map(function (x) { return x.e }).sort(function (x, y) { return x - y })
+    return { t: p.t, e: win[Math.floor(win.length / 2)] }
+  })
+
+  // 2) 挥拍检测：局部极大 + 高出噪声底 + 明显高出前 0.45 秒的局部基线
+  const es = series.map(function (p) { return p.e })
+  const med = median(es)
+  const mad = median(es.map(function (v) { return Math.abs(v - med) })) || 0
+  const noise = med + 2.5 * mad
+  let thr = Math.max(13, noise)
+  const win = Math.max(2, Math.round(0.45 / dt))
+  let peaks = []
+  // v3：最小间隔按采样密度自适应（限制在 0.28~0.42 秒），密集多拍不再被强行合并。
+  const minGap = U.clamp(dt * 3, 0.28, 0.42)
+  if (eMaxRaw >= 3) {
+    for (let pass = 0; pass < 5; pass++) {
+      peaks = []
+      for (let i = 1; i < series.length - 1; i++) {
+        const p = series[i]
+        if (p.e < thr || p.e <= series[i - 1].e || p.e < series[i + 1].e) continue
+        if (eVals[i] < 3) continue // 绝对能量不足，是噪声不是动作
+        let lo = p.e
+        for (let k = 1; k <= win && i - k >= 0; k++) lo = Math.min(lo, series[i - k].e)
+        if (p.e - lo < Math.max(9, p.e * 0.32)) continue // 持续性走动：没有明显起跳
+        // v3 回落确认：挥拍后能量必须明显回落，否则是持续走动/镜头残留而不是一次击球。
+        // 峰顶是序列末点时没有后续数据，放行以免误杀尾段动作。
+        let fell = i + win >= series.length
+        for (let k = 1; k <= win && i + k < series.length; k++) {
+          if (series[i + k].e <= p.e * 0.6) { fell = true; break }
+        }
+        if (!fell) continue
+        const last = peaks[peaks.length - 1]
+        if (last && p.t - last.t < minGap) {
+          if (p.e > last.e) peaks[peaks.length - 1] = p // 间隔太近时保留更强的那个
+          continue
+        }
+        peaks.push(p)
+      }
+      if (peaks.length / Math.max(dur, 1) * 60 <= MAX_SHOTS_PER_MIN) break
+      thr *= 1.18
+    }
+  }
+
+  // 3) 每次挥拍的动态：起跳时间、爆发系数、所在场区
+  const speeds = []
+  for (let i = 0; i < raw.length; i++) {
+    if (i && raw[i].tr && raw[i - 1].tr) {
+      speeds.push(Math.hypot((raw[i].x - raw[i - 1].x) * GRID_W / GRID_H, raw[i].y - raw[i - 1].y) / dt)
+    } else {
+      speeds.push(0)
+    }
+  }
+  const rich = peaks.map(function (p, idx) {
+    const i = series.indexOf(p)
+    let rise = 0
+    for (let k = 1; k <= win && i - k >= 0; k++) {
+      if (series[i - k].e <= p.e * 0.35) { rise = k * dt; break }
+      rise = k * dt
+    }
+    // v3 动作阶段：沿能量曲线向前找引拍起点（能量降到 35% 以下的那一刻），
+    // 向后找随挥结束（能量降到 45% 以下）。三者都是小数秒，供切片精准定位。
+    let readyT = p.t - rise
+    let followT = p.t + dt
+    for (let k = 1; k <= win && i + k < series.length; k++) {
+      followT = series[i + k].t
+      if (series[i + k].e <= p.e * 0.45) break
+    }
+    let sp = 0
+    for (let k = -3; k <= 3; k++) {
+      const j = i + k
+      if (j >= 0 && j < speeds.length) sp = Math.max(sp, speeds[j])
+    }
+    const s = raw[i]
+    const amp = p.e
+    const explosive = rise <= 0.16 && amp >= 45
+    return {
+      t: p.t,
+      e: p.e,
+      rise: U.round(rise, 2),
+      speed: U.round(sp, 1),
+      zone: s.tr ? zoneOfX(s.x) : 'unknown',
+      kind: explosive ? 'explosive' : 'steady',
+      // 动作阶段：击球瞬间落在 impact，片段从 ready 到 follow
+      phase: {
+        ready: U.round(Math.max(0, readyT), 1),
+        impact: U.round(p.t, 1),
+        follow: U.round(Math.min(totalDur, Math.max(p.t + dt, followT)), 1)
+      }
+    }
+  })
+  const explosiveCount = rich.filter(function (p) { return p.kind === 'explosive' }).length
+
+  // 4) 回合切分：击球间隔中位数 × 3.2，限制在 2.2~8 秒
+  const gaps = []
+  for (let i = 1; i < peaks.length; i++) gaps.push(peaks[i].t - peaks[i - 1].t)
+  const medGap = median(gaps) || 1.2
+  const splitGap = Math.min(8, Math.max(2.2, medGap * 3.2))
+  const rallies = []
+  let cur = []
+  peaks.forEach(function (p, i) {
+    if (i > 0 && p.t - peaks[i - 1].t > splitGap) {
+      if (cur.length >= 2) rallies.push(cur.slice())
+      cur = []
+    }
+    cur.push(p)
+  })
+  if (cur.length >= 2) rallies.push(cur.slice())
+
+  const rallyCount = Math.max(1, rallies.length)
+  const avgShots = U.round(peaks.length / rallyCount, 1)
+
+  const bucketCounts = [0, 0, 0, 0]
+  rallies.forEach(function (r) {
+    const n = r.length
+    if (n <= 2) bucketCounts[0]++
+    else if (n <= 4) bucketCounts[1]++
+    else if (n <= 8) bucketCounts[2]++
+    else bucketCounts[3]++
+  })
+  const rallyTotal = bucketCounts.reduce(function (a, b) { return a + b }, 0) || 1
+  const buckets = bucketCounts.map(function (c, i) {
+    const ratio = Math.round(c / rallyTotal * 100)
+    return { key: ['r1_2', 'r3_4', 'r5_8', 'r9'][i], ratio: ratio, ratioText: ratio + '%' }
+  })
+
+  // 5) 分 8 段强度曲线
+  const SEG = 8
+  const segments = []
+  for (let i = 0; i < SEG; i++) {
+    const s0 = times[0] + dur * i / SEG
+    const s1 = times[0] + dur * (i + 1) / SEG
+    const inSeg = series.filter(function (p) { return p.t >= s0 && p.t < s1 })
+    segments.push({
+      seg: i + 1,
+      start: Math.round(s0),
+      end: Math.round(s1),
+      time: mmss(s0),
+      intensity: inSeg.length ? Math.round(inSeg.reduce(function (s, p) { return s + p.e }, 0) / inSeg.length) : 0
+    })
+  }
+
+  const maxE = es.reduce(function (m, v) { return Math.max(m, v) }, 0)
+  const active = es.filter(function (v) { return v >= 18 }).length
+  const activeRatio = Math.round(active / es.length * 100)
+  const avgIntensity = Math.round(es.reduce(function (s, v) { return s + v }, 0) / es.length)
+  const head = segments.slice(0, 4).reduce(function (s, x) { return s + x.intensity }, 0) / 4
+  const tail = segments.slice(4).reduce(function (s, x) { return s + x.intensity }, 0) / 4
+  const decayPct = U.round(Math.max(0, (head - tail) / Math.max(head, 1) * 100), 0)
+
+  // 6) 人物位移：累计位移、变向次数、横向覆盖、场区停留分布
+  let distance = 0
+  let changes = 0
+  let lastDir = 0
+  let lastChangeT = -1
+  let lastX = -1
+  let lastY = -1
+  const zoneTime = { left: 0, center: 0, right: 0 }
+  const depthTime = { far: 0, near: 0 }
+  const cells = {}
+  let tracked = 0
+  let camN = 0
+  let multi = 0
+  let lastTrackedT = -1
+  raw.forEach(function (s, i) {
+    if (s.cam) camN++
+    if (s.nb) multi++
+    if (!s.tr) return
+    tracked++
+    zoneTime[zoneOfX(s.x)]++
+    depthTime[s.y < 0.5 ? 'far' : 'near']++
+    cells[zoneOfX(s.x) + (s.y < 0.5 ? 'F' : 'N')] = 1
+    if (lastX >= 0 && times[i] - lastTrackedT <= dt * 1.5) {
+      const dx = (s.x - lastX) * GRID_W / GRID_H
+      const dy = s.y - lastY
+      const dist = Math.hypot(dx, dy)
+      distance += dist
+      const dir = dx > 0.004 ? 1 : (dx < -0.004 ? -1 : 0)
+      if (dir && lastDir && dir !== lastDir && dist > 0.006 && times[i] - lastChangeT > 0.25) {
+        changes++
+        lastChangeT = times[i]
+      }
+      if (dir) lastDir = dir
+    }
+    lastX = s.x
+    lastY = s.y
+    lastTrackedT = times[i]
+  })
+  const n = raw.length
+  const trackRatio = U.round(tracked / n, 2)
+  const cameraRatio = U.round(camN / n, 2)
+  const multiRatio = U.round(multi / n, 2)
+  const coverage = Object.keys(cells).length
+  const zoneTotal = zoneTime.left + zoneTime.center + zoneTime.right || 1
+  const zones = [
+    { key: 'left', label: '左侧', ratio: Math.round(zoneTime.left / zoneTotal * 100) },
+    { key: 'center', label: '中路', ratio: Math.round(zoneTime.center / zoneTotal * 100) },
+    { key: 'right', label: '右侧', ratio: Math.round(zoneTime.right / zoneTotal * 100) }
+  ]
+  const depthTotal = depthTime.far + depthTime.near || 1
+
+  // 置信度：人物追踪率为主，镜头运动与多人同框各扣一部分
+  const confidence = Math.round(U.clamp(0.6 * trackRatio + 0.22 * (1 - cameraRatio) + 0.18 * (1 - multiRatio), 0, 1) * 100)
+
+  // v3 可靠性自评：动作点密度 + 追踪质量综合判定。
+  // 训练视频再慢，也不该整段只检测到 0~2 次动作；一旦过疏，说明这次追踪基本没锁住人，
+  // 或画面里几乎没有可分析的挥拍 —— 必须标记 unreliable，让上层降级为估算而不是拿脏数据冒充实测。
+  // 注意：multiRatio 在单人快速挥拍时会因前后残影虚高，不能作为硬否决条件，
+  //       它已通过 confidence（含多人惩罚）与独立的 multiWarn 体现，这里只用 confidence 兜底。
+  const perMin = Math.round(peaks.length / Math.max(dur, 1) * 60)
+  const sparse = peaks.length < 3 || perMin < 8
+  const densityOk = peaks.length >= 3 && perMin >= 8
+  const trackOk = trackRatio >= 0.35
+  const camOk = cameraRatio <= 0.5
+  const reliable = !!(densityOk && trackOk && camOk && confidence >= 45)
+  const qualityReasons = []
+  if (!densityOk) qualityReasons.push('动作点过少或密度过低')
+  if (!trackOk) qualityReasons.push('人物追踪率不足')
+  if (!camOk) qualityReasons.push('镜头晃动/平移过多')
+  if (confidence < 45) qualityReasons.push('画面置信度低')
+  // 多人同框仅作提示，不否决可靠性：真实双人同框会因 confidence 下降被拦，
+  // 而单人快速挥拍的瞬时残影不该误伤。
+  const multiWarn = multiRatio > 0.6
+
+  // 存储用：序列降采样到 ≤ 90 点，峰值最多 240 个
+  const keep = 90
+  const step = Math.max(1, Math.ceil(series.length / keep))
+  const slim = []
+  for (let i = 0; i < series.length; i += step) {
+    const slice = series.slice(i, i + step)
+    slim.push({ t: slice[0].t, e: Math.round(slice.reduce(function (s, p) { return s + p.e }, 0) / slice.length) })
+  }
+
+  const fps = totalDur > 0 ? U.round(state.frames / totalDur, 1) : 0
+
+  return {
+    ok: true,
+    version: 3,
+    source: 'frame',
+    reason: reason || 'ended',
+    duration: U.round(dur, 1),
+    frameCount: state.frames,
+    sampleCount: series.length,
+    fps: fps,
+    usedPts: usePts,
+    // v3 可靠性：上层据此决定「实测」还是「估算」，稀疏数据不再冒充实测
+    quality: {
+      reliable: reliable,
+      sparse: sparse,
+      perMin: perMin,
+      peakCount: peaks.length,
+      multiWarn: multiWarn,
+      reasons: qualityReasons
+    },
+    series: slim,
+    segments: segments,
+    peaks: rich.slice(0, 240),
+    metrics: {
+      totalShots: peaks.length,
+      peakCount: peaks.length,
+      rallyCount: rallyCount,
+      avgShots: avgShots,
+      shotsPerMin: Math.round(peaks.length / Math.max(dur, 1) * 60),
+      activeRatio: activeRatio,
+      avgIntensity: avgIntensity,
+      maxIntensity: Math.round(maxE),
+      decayPct: decayPct,
+      buckets: buckets,
+      sampleInterval: U.round(dt, 2),
+      confidence: confidence,
+      trackRatio: trackRatio,
+      cameraRatio: cameraRatio,
+      multiRatio: multiRatio,
+      movement: {
+        distance: U.round(distance, 1),
+        changes: changes,
+        avgSpeed: U.round(distance / Math.max(dur, 0.1), 2),
+        peakSpeed: U.round(pct(speeds, 0.95), 2),
+        explosiveCount: explosiveCount,
+        explosiveRatio: peaks.length ? Math.round(explosiveCount / peaks.length * 100) : 0,
+        coverage: coverage,
+        zones: zones,
+        farRatio: Math.round(depthTime.far / depthTotal * 100),
+        nearRatio: Math.round(depthTime.near / depthTotal * 100)
+      },
+      method: '人物追踪 ' + state.frames + ' 帧 / ' + series.length + ' 点 · 追踪率 ' + Math.round(trackRatio * 100) + '%'
+    }
+  }
+}
+
+/**
+ * 逐帧分析一段本地视频
+ * @param {Object} opts { path, duration(秒), onProgress(ratio, info) }
+ * @returns {Promise<Object>} 失败时返回 { ok:false, reason }
+ */
+function analyzeVideo(opts) {
+  const options = opts || {}
+  const src = options.path
+  const duration = Number(options.duration) || 0
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : function () {}
+
+  if (!src) return Promise.resolve({ ok: false, reason: 'no_path' })
+  if (!supported()) return Promise.resolve({ ok: false, reason: 'unsupported', sdk: sdkVersion() })
+
+  return new Promise(function (resolve) {
+    let decoder
+    try {
+      decoder = wx.createVideoDecoder()
+    } catch (e) {
+      return resolve({ ok: false, reason: 'create_failed' })
+    }
+
+    const tracker = createTracker()
+    const state = { frames: 0, samples: [], minPts: 0, maxPts: 0, ended: false, nullTries: 0, tracked: 0 }
+    let settled = false
+
+    function finish(reason) {
+      if (settled) return
+      settled = true
+      try { decoder.off && decoder.off('ended', onEnded) } catch (e) {}
+      try { decoder.remove && decoder.remove() } catch (e) {}
+      resolve(summarize(state, duration, reason))
+    }
+
+    function onEnded() {
+      state.ended = true
+      setTimeout(function () { finish('ended') }, 80)
+    }
+
+    try { decoder.on('ended', onEnded) } catch (e) {}
+
+    function consume(frame) {
+      state.frames++
+      const w = frame.width | 0
+      const h = frame.height | 0
+      if (!w || !h || !frame.data) return
+
+      if (typeof frame.pkPts === 'number') {
+        if (!state.minPts || frame.pkPts < state.minPts) state.minPts = frame.pkPts
+        if (frame.pkPts > state.maxPts) state.maxPts = frame.pkPts
+      }
+
+      if (state.frames % SAMPLE_STRIDE !== 1) return
+
+      const grid = sampleGrid(frame.data, w, h)
+      if (!grid) return
+      const s = tracker.push(grid)
+      s.f = state.frames
+      s.pts = typeof frame.pkPts === 'number' ? frame.pkPts : null
+      if (s.tr) state.tracked++
+      state.samples.push(s)
+    }
+
+    function tick() {
+      if (settled) return
+      let got = 0
+      try {
+        for (let i = 0; i < 16; i++) {
+          const frame = decoder.getFrameData()
+          if (!frame) break
+          got++
+          consume(frame)
+        }
+      } catch (e) {
+        return finish('error')
+      }
+
+      let ratio = 0
+      if (duration > 0) {
+        if (state.maxPts > state.minPts) ratio = Math.min(1, (state.maxPts - state.minPts) / (duration * 1000))
+        else ratio = Math.min(1, (state.frames / 30) / duration)
+      }
+      const last = state.samples[state.samples.length - 1] || null
+      onProgress(U.clamp(ratio, 0, 0.99), {
+        frames: state.frames,
+        samples: state.samples.length,
+        tracked: state.tracked,
+        // 实时回传：当前人物运动能量、是否追踪到人物、镜头是否在动，供分析页画真波形
+        e: last ? last.e : 0,
+        tr: last ? last.tr : 0,
+        cam: last ? last.cam : 0,
+        x: last ? last.x : -1,
+        y: last ? last.y : -1
+      })
+
+      if (got === 0) {
+        if (state.ended) return finish('ended')
+        state.nullTries++
+        if (state.nullTries > 360) return finish('stalled')
+        setTimeout(tick, 16)
+        return
+      }
+      state.nullTries = 0
+      setTimeout(tick, 0)
+    }
+
+    function loop() {
+      if (settled) return
+      tick()
+    }
+
+    let startRet
+    try {
+      startRet = decoder.start({ source: src, abortAudio: true })
+    } catch (e) {
+      return finish('start_failed')
+    }
+    if (startRet && typeof startRet.then === 'function') {
+      startRet.then(loop).catch(function () { finish('start_failed') })
+    } else {
+      try { decoder.on('start', loop) } catch (e) {}
+      setTimeout(function () { if (!settled && state.frames === 0) loop() }, 150)
+    }
+  })
+}
+
+module.exports = { analyzeVideo, supported, sdkVersion, sampleGrid, summarize, createTracker, GRID_W, GRID_H }
+
+  });
+
+  global.YujiCore = {
+    C: load('./utils/contract.js'),
+    U: load('./utils/util.js'),
+    knowledge: load('./data/knowledge.js'),
+    analyzer: load('./utils/analyzer.js'),
+    frameAnalyzer: load('./utils/frameAnalyzer.js'),
+    require: load
+  }
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
+/* 羽迹网页版存储层
+   小程序 wx.getStorageSync / saveFile 的浏览器替代：
+   - 结构化数据（视频元信息 / 分析报告 / 打卡 / 复盘 / 档案）→ localStorage，对应小程序 Storage
+   - 视频文件本体 → IndexedDB 存 Blob，对应小程序 saveFile 永久目录
+   这样报告页能长期回看视频，不依赖临时路径。 */
+(function (global) {
+  'use strict'
+  var C = global.YujiCore.C
+
+  var DB_NAME = 'yuji_web'
+  var STORE = 'videos'
+  var db = null
+
+  function openDB() {
+    return new Promise(function (resolve, reject) {
+      if (db) return resolve(db)
+      if (!global.indexedDB) return reject(new Error('浏览器不支持 IndexedDB'))
+      var req = global.indexedDB.open(DB_NAME, 1)
+      req.onupgradeneeded = function () {
+        var d = req.result
+        if (!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE)
+      }
+      req.onsuccess = function () { db = req.result; resolve(db) }
+      req.onerror = function () { reject(req.error) }
+    })
+  }
+
+  function putBlob(key, blob) {
+    return openDB().then(function (d) {
+      return new Promise(function (resolve, reject) {
+        var tx = d.transaction(STORE, 'readwrite')
+        tx.objectStore(STORE).put(blob, key)
+        tx.oncomplete = function () { resolve(key) }
+        tx.onerror = function () { reject(tx.error) }
+      })
+    })
+  }
+
+  function getBlob(key) {
+    return openDB().then(function (d) {
+      return new Promise(function (resolve, reject) {
+        var tx = d.transaction(STORE, 'readonly')
+        var r = tx.objectStore(STORE).get(key)
+        r.onsuccess = function () { resolve(r.result || null) }
+        r.onerror = function () { reject(r.error) }
+      })
+    })
+  }
+
+  function delBlob(key) {
+    return openDB().then(function (d) {
+      return new Promise(function (resolve) {
+        var tx = d.transaction(STORE, 'readwrite')
+        tx.objectStore(STORE).delete(key)
+        tx.oncomplete = function () { resolve() }
+        tx.onerror = function () { resolve() }
+      })
+    })
+  }
+
+  // ---- 结构化数据：localStorage，接口对齐小程序 storage.js ----
+  function get(key, fallback) {
+    try {
+      var v = localStorage.getItem(key)
+      if (v === null || v === '') return fallback
+      return JSON.parse(v)
+    } catch (e) { return fallback }
+  }
+  function set(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); return true } catch (e) { return false }
+  }
+  function all(collection) { var v = get(collection, []); return Array.isArray(v) ? v : [] }
+  function saveAll(collection, list) { return set(collection, list) }
+  function upsert(collection, item, idKey) {
+    var list = all(collection); var key = idKey || 'id'
+    var idx = list.findIndex(function (x) { return x[key] === item[key] })
+    if (idx >= 0) list[idx] = Object.assign({}, list[idx], item)
+    else list.unshift(item)
+    saveAll(collection, list)
+    return item
+  }
+  function find(collection, idKey, id) {
+    return all(collection).find(function (x) { return x[idKey] === id }) || null
+  }
+  function remove(collection, idKey, id) {
+    saveAll(collection, all(collection).filter(function (x) { return x[idKey] !== id }))
+  }
+  function seedProfile() {
+    if (!get(C.STORAGE.PROFILE, null)) {
+      set(C.STORAGE.PROFILE, { id: 'me', nickname: '我', dominantHand: '右手', level: '新手', goal: '提升稳定性', createdAt: Date.now(), baselineAbility: null, milestoneCount: 0 })
+    }
+  }
+
+  global.YujiStore = {
+    get: get, set: set, all: all, saveAll: saveAll, upsert: upsert, find: find, remove: remove,
+    seedProfile: seedProfile,
+    putBlob: putBlob, getBlob: getBlob, delBlob: delBlob,
+    objectURL: function (blob) { return URL.createObjectURL(blob) }
+  }
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
 <script>
 (function(){
-  var K=window.YujiCore,S=window.YujiStore,C=K.C;
+  var K=window.YujiCore, S=window.YujiStore, C=K.C;
   S.seedProfile();
   var vid='demo_vid';
   var r=K.analyzer.analyze({level:'进阶',scenario:'training',goal:'提升稳定性',videoInfo:{duration:52},matchType:'singles'});
@@ -17,6 +2274,9 @@
   S.set(C.STORAGE.REVIEWS,[
     {id:'rv1',videoId:vid,summary:'步法到位慢，杀球时机偏晚',intensity:'中等',feedbacks:[{category:'技术问题',text:'后场高远球打不到位',correction:'击球点提前半拍'}],createdAt:Date.now()}
   ]);
-  document.body.textContent='SEEDED';
+  document.body.textContent='数据已写入，正在跳转...';
+  setTimeout(function(){ location.replace('index.html') }, 600);
 })();
-</script></body></html>
+</script>
+</body>
+</html>
