@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="description" content="羽迹 —— 个人羽毛球训练视频复盘工具。视频只在浏览器里逐帧处理，不上传、不经过服务器。">
+  <title>羽迹 · 个人羽毛球训练视频复盘</title>
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/report.css">
+</head>
+<body>
+  <div id="app"></div>
+
+  <noscript>羽迹需要启用 JavaScript 才能运行视频分析功能。</noscript>
+
+  <!-- 核心逻辑（由 build-core.js 从小程序原样打包，含 contract/knowledge/util/analyzer/frameAnalyzer） -->
+  <script src="js/core.js"></script>
+  <!-- 浏览器存储层：localStorage + IndexedDB -->
+  <script src="js/store.js"></script>
+  <!-- 取帧层：video + canvas 替代 wx.createVideoDecoder -->
+  <script src="js/decode.js"></script>
+  <!-- SPA 应用：路由与页面 -->
+  <script src="js/app.js"></script>
+</body>
+</html>

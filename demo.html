@@ -1,0 +1,22 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+<script src="js/core.js"></script><script src="js/store.js"></script>
+<script>
+(function(){
+  var K=window.YujiCore,S=window.YujiStore,C=K.C;
+  S.seedProfile();
+  var vid='demo_vid';
+  var r=K.analyzer.analyze({level:'进阶',scenario:'training',goal:'提升稳定性',videoInfo:{duration:52},matchType:'singles'});
+  r.videoId=vid;
+  S.upsert(C.STORAGE.ANALYSES,r,'id');
+  S.upsert(C.STORAGE.VIDEOS,{videoId:vid,duration:52,size:8.4*1024*1024,status:'已完成'},'videoId');
+  S.set(C.STORAGE.CHECKINS,[
+    {id:'c1',date:'2026-12-05',type:'训练',minutes:60,note:'多球步法'},
+    {id:'c2',date:'2026-12-03',type:'实战',minutes:45,note:'和朋友对打'},
+    {id:'c3',date:'2026-12-01',type:'训练',minutes:50,note:'高远球'}
+  ]);
+  S.set(C.STORAGE.REVIEWS,[
+    {id:'rv1',videoId:vid,summary:'步法到位慢，杀球时机偏晚',intensity:'中等',feedbacks:[{category:'技术问题',text:'后场高远球打不到位',correction:'击球点提前半拍'}],createdAt:Date.now()}
+  ]);
+  document.body.textContent='SEEDED';
+})();
+</script></body></html>
